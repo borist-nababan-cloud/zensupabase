@@ -1,0 +1,751 @@
+-- ============================================================================
+-- Migration: 20261129134500_therapist_flow_jadwal_shift_sorting.sql
+-- Purpose:
+--   Upgrade RPC public.get_pos_therapist_flow(p_kode_outlet, p_tanggal) to:
+--     1. Resolve daily shift schedule per canonical_kodekaryawan from
+--        hrd_jadwal_harian + hrd_master_shift (prioritizing hrd_jadwal_harian.jmasuk).
+--     2. Resolve active leave/permit status from hrd_presensi_cuti +
+--        hrd_presensi_ijin + hrd_presensi_tag using canonical_kodekaryawan.
+--     3. Categorize rows with attendance-first logic (sort_bucket 0..3):
+--          - 0: Active/present (has absen OR scheduled non-off without leave)
+--          - 1: Leave/Permit (Cuti/Ijin) without absen
+--          - 2: Scheduled OFF without absen
+--          - 3: No Jadwal without absen
+--     4. Assign NO_JADWAL / OFF therapists who have absen to the nearest
+--        active therapist jmasuk group on that outlet/date (with fallback
+--        to active non-OFF hrd_master_shift rows if no therapist schedules exist).
+--     5. Sort BM & RF rows by:
+--          sort_bucket ASC,
+--          effective_jmasuk ASC NULLS LAST,
+--          noslot (ATAS ASC / BAWAH DESC via v_status_slot),
+--          fp_in ASC NULLS LAST (Opsi T1 tie-breaker),
+--          group_num ASC NULLS LAST, ngroup, namakaryawan, kodekaryawan.
+-- ============================================================================
+
+CREATE OR REPLACE FUNCTION public.get_pos_therapist_flow(
+  p_kode_outlet TEXT DEFAULT NULL,
+  p_tanggal DATE DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_uid UUID := auth.uid();
+  v_user_role INTEGER;
+  v_user_outlet TEXT;
+  v_is_locked BOOLEAN := false;
+  v_target_outlet TEXT;
+  v_name_outlet TEXT;
+  v_today_wib DATE := (now() AT TIME ZONE 'Asia/Jakarta')::date;
+  v_target_date DATE;
+
+  v_status_slot SMALLINT := 0;
+  v_source TEXT := 'DEFAULT';
+  v_updated_by TEXT := NULL;
+  v_updated_at TIMESTAMPTZ := NULL;
+  v_master_found BOOLEAN := false;
+  v_prev_slot SMALLINT := NULL;
+
+  v_bm_rows JSONB := '[]'::jsonb;
+  v_rf_rows JSONB := '[]'::jsonb;
+  v_bm_therapists INTEGER := 0;
+  v_bm_present INTEGER := 0;
+  v_bm_guests INTEGER := 0;
+  v_rf_therapists INTEGER := 0;
+  v_rf_present INTEGER := 0;
+  v_rf_guests INTEGER := 0;
+  v_total_active_started INTEGER := 0;
+BEGIN
+  -- 1. Auth & RBAC Validation (Roles 5, 6, 8, 11, 13, 14, 15, 16, 19, 20 ONLY)
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'Autentikasi diperlukan.' USING ERRCODE = '42501';
+  END IF;
+
+  SELECT user_role, NULLIF(TRIM(kode_outlet), '')
+  INTO v_user_role, v_user_outlet
+  FROM public.users_profile
+  WHERE uid = v_uid;
+
+  IF v_user_role IS NULL OR v_user_role NOT IN (5, 6, 8, 11, 13, 14, 15, 16, 19, 20) THEN
+    RAISE EXCEPTION 'Akses ditolak. Role Anda tidak berwenang membuka menu Therapist Flow.' USING ERRCODE = '42501';
+  END IF;
+
+  -- 2. Outlet Scoping (Locked vs Single-Outlet Multi-Outlet Selector)
+  v_is_locked := v_user_role IN (6, 11, 14, 15, 19);
+
+  IF v_is_locked THEN
+    IF v_user_outlet IS NULL THEN
+      RAISE EXCEPTION 'Kode outlet wajib terdaftar pada profil pengguna Anda.' USING ERRCODE = '22023';
+    END IF;
+    v_target_outlet := v_user_outlet;
+  ELSE
+    IF UPPER(TRIM(COALESCE(p_kode_outlet, ''))) = 'ALL' THEN
+      RAISE EXCEPTION 'Pilih 1 outlet spesifik (opsi Semua Outlet tidak diizinkan).' USING ERRCODE = '22023';
+    END IF;
+    v_target_outlet := COALESCE(NULLIF(TRIM(p_kode_outlet), ''), '101');
+  END IF;
+
+  v_target_date := COALESCE(p_tanggal, v_today_wib);
+
+  SELECT mo.name_outlet
+  INTO v_name_outlet
+  FROM public.master_outlet mo
+  WHERE mo.kode_outlet = v_target_outlet;
+
+  -- 3. Resolve status_slot from ot_pos_tr_flow_master (0=ATAS/ASC, 1=BAWAH/DESC)
+  SELECT m.status_slot, m.source, m.updated_by, m.updated_at
+  INTO v_status_slot, v_source, v_updated_by, v_updated_at
+  FROM public.ot_pos_tr_flow_master m
+  WHERE m.kode_outlet = v_target_outlet
+    AND m.tanggal = v_target_date
+  LIMIT 1;
+
+  IF FOUND THEN
+    v_master_found := true;
+  ELSE
+    v_master_found := false;
+    IF v_target_date = v_today_wib THEN
+      SELECT m.status_slot
+      INTO v_prev_slot
+      FROM public.ot_pos_tr_flow_master m
+      WHERE m.kode_outlet = v_target_outlet
+        AND m.tanggal = (v_target_date - INTERVAL '1 day')::date
+      LIMIT 1;
+
+      IF FOUND THEN
+        v_status_slot := CASE WHEN v_prev_slot = 0 THEN 1 ELSE 0 END;
+        v_source := 'ESTIMATED_FLIP';
+      ELSE
+        v_status_slot := 0;
+        v_source := 'DEFAULT';
+      END IF;
+    ELSE
+      v_status_slot := 0;
+      v_source := 'DEFAULT';
+    END IF;
+  END IF;
+
+  -- 4. Compute Therapist Flow rows with Dual-Competency Identity Merge (Option A)
+  --    + Daily Schedule (hrd_jadwal_harian / hrd_master_shift), Leave/Permit, & Shift Sorting
+  WITH karyawan_identity AS (
+    SELECT
+      NULLIF(TRIM(k.kodekaryawan), '') AS kodekaryawan,
+      NULLIF(TRIM(k.idkaryawan), '') AS idkaryawan,
+      UPPER(TRIM(COALESCE(k.departemen, ''))) AS departemen,
+      NULLIF(TRIM(k.primary_kodekaryawan), '') AS primary_kodekaryawan,
+      COALESCE(
+        NULLIF(TRIM(k.primary_kodekaryawan), ''),
+        NULLIF(TRIM(k.kodekaryawan), '')
+      ) AS canonical_kodekaryawan
+    FROM public.ot_hrd_karyawan_info k
+    WHERE k.kode_outlet = v_target_outlet
+      AND NULLIF(TRIM(k.kodekaryawan), '') IS NOT NULL
+  ),
+  canonical_meta AS (
+    SELECT
+      ki.canonical_kodekaryawan,
+      (COUNT(DISTINCT ki.kodekaryawan) > 1) AS is_dual_competency
+    FROM karyawan_identity ki
+    GROUP BY ki.canonical_kodekaryawan
+  ),
+  absen_day AS (
+    SELECT
+      COALESCE(
+        ki_code.canonical_kodekaryawan,
+        ki_id.canonical_kodekaryawan,
+        NULLIF(TRIM(a.kodekaryawan), '')
+      ) AS canonical_kodekaryawan,
+      NULLIF(TRIM(a.kodekaryawan), '') AS kodekaryawan,
+      NULLIF(TRIM(a.id_karyawan), '') AS id_karyawan,
+      a.fp_in,
+      a.fp_out
+    FROM public.ot_hrd_absen_harian a
+    LEFT JOIN karyawan_identity ki_code
+      ON ki_code.kodekaryawan = NULLIF(TRIM(a.kodekaryawan), '')
+    LEFT JOIN LATERAL (
+      SELECT ki.canonical_kodekaryawan
+      FROM karyawan_identity ki
+      WHERE NULLIF(TRIM(a.kodekaryawan), '') IS NULL
+        AND NULLIF(TRIM(a.id_karyawan), '') IS NOT NULL
+        AND ki.idkaryawan = NULLIF(TRIM(a.id_karyawan), '')
+      ORDER BY CASE WHEN ki.primary_kodekaryawan IS NULL THEN 0 ELSE 1 END, ki.kodekaryawan ASC
+      LIMIT 1
+    ) ki_id ON true
+    WHERE a.kode_outlet = v_target_outlet
+      AND a.tanggal = v_target_date
+  ),
+  jadwal_day AS (
+    SELECT DISTINCT ON (canonical_kodekaryawan)
+      canonical_kodekaryawan,
+      is_off,
+      shift_name,
+      resolved_jmasuk AS jadwal_jmasuk,
+      resolved_jkeluar AS jadwal_jkeluar
+    FROM (
+      SELECT
+        COALESCE(ki.canonical_kodekaryawan, NULLIF(TRIM(j.kodekaryawan), '')) AS canonical_kodekaryawan,
+        (
+          COALESCE(j.is_off, false)
+          OR UPPER(TRIM(COALESCE(j.nama_shift, ''))) = 'OFF'
+          OR (j.jmasuk = '00:00:00'::time AND j.jkeluar = '00:00:00'::time)
+        ) AS is_off,
+        COALESCE(
+          NULLIF(TRIM(s_name.namashift), ''),
+          NULLIF(TRIM(j.nama_shift), ''),
+          NULLIF(TRIM(s_id.namashift), '')
+        ) AS shift_name,
+        CASE
+          WHEN (
+            COALESCE(j.is_off, false)
+            OR UPPER(TRIM(COALESCE(j.nama_shift, ''))) = 'OFF'
+            OR (j.jmasuk = '00:00:00'::time AND j.jkeluar = '00:00:00'::time)
+          ) THEN NULL::time
+          ELSE COALESCE(
+            NULLIF(j.jmasuk, '00:00:00'::time),
+            NULLIF(s_name.jmasuk, '00:00:00'::time),
+            NULLIF(s_id.jmasuk, '00:00:00'::time),
+            j.jmasuk,
+            s_name.jmasuk,
+            s_id.jmasuk
+          )
+        END AS resolved_jmasuk,
+        CASE
+          WHEN (
+            COALESCE(j.is_off, false)
+            OR UPPER(TRIM(COALESCE(j.nama_shift, ''))) = 'OFF'
+            OR (j.jmasuk = '00:00:00'::time AND j.jkeluar = '00:00:00'::time)
+          ) THEN NULL::time
+          ELSE COALESCE(
+            NULLIF(j.jkeluar, '00:00:00'::time),
+            s_name.jkeluar,
+            s_id.jkeluar
+          )
+        END AS resolved_jkeluar,
+        (NULLIF(TRIM(j.kodekaryawan), '') = COALESCE(ki.canonical_kodekaryawan, NULLIF(TRIM(j.kodekaryawan), ''))) AS is_primary_row,
+        j.lasteditdate,
+        j.local_autonum
+      FROM public.hrd_jadwal_harian j
+      LEFT JOIN karyawan_identity ki
+        ON ki.kodekaryawan = NULLIF(TRIM(j.kodekaryawan), '')
+      LEFT JOIN LATERAL (
+        SELECT s.namashift, s.jmasuk, s.jkeluar
+        FROM public.hrd_master_shift s
+        WHERE s.kode_outlet = j.kode_outlet
+          AND NULLIF(TRIM(COALESCE(j.nama_shift, '')), '') IS NOT NULL
+          AND LOWER(TRIM(COALESCE(s.namashift, ''))) = LOWER(TRIM(COALESCE(j.nama_shift, '')))
+        ORDER BY
+          CASE WHEN UPPER(COALESCE(s.aktif, '')) = 'Y' THEN 0 ELSE 1 END,
+          s.local_autonum ASC
+        LIMIT 1
+      ) s_name ON true
+      LEFT JOIN public.hrd_master_shift s_id
+        ON s_id.kode_outlet = j.kode_outlet
+       AND s_id.local_autonum = j.kodeshift
+      WHERE j.kode_outlet = v_target_outlet
+        AND j.tglmasuk = v_target_date
+        AND NULLIF(TRIM(j.kodekaryawan), '') IS NOT NULL
+    ) j_raw
+    ORDER BY
+      canonical_kodekaryawan,
+      is_primary_row DESC,
+      is_off ASC,
+      lasteditdate DESC NULLS LAST,
+      local_autonum DESC
+  ),
+  cuti_day AS (
+    SELECT DISTINCT ON (COALESCE(ki.canonical_kodekaryawan, NULLIF(TRIM(c.kodekaryawan), '')))
+      COALESCE(ki.canonical_kodekaryawan, NULLIF(TRIM(c.kodekaryawan), '')) AS canonical_kodekaryawan,
+      UPPER(TRIM(COALESCE(NULLIF(TRIM(c.tagpresensi), ''), 'C'))) AS tag_code,
+      COALESCE(NULLIF(TRIM(t.namatag), ''), 'CUTI') AS tag_label,
+      NULLIF(TRIM(c.keterangan), '') AS keterangan
+    FROM public.hrd_presensi_cuti c
+    LEFT JOIN karyawan_identity ki
+      ON ki.kodekaryawan = NULLIF(TRIM(c.kodekaryawan), '')
+    LEFT JOIN public.hrd_presensi_tag t
+      ON t.kode_outlet = c.kode_outlet
+     AND UPPER(TRIM(COALESCE(t.tagid, ''))) = UPPER(TRIM(COALESCE(NULLIF(TRIM(c.tagpresensi), ''), 'C')))
+    WHERE c.kode_outlet = v_target_outlet
+      AND c.is_cancelled = false
+      AND NULLIF(TRIM(c.kodekaryawan), '') IS NOT NULL
+      AND (
+        c.tanggal = v_target_date
+        OR (
+          c.tanggal IS NULL
+          AND c.tglstart IS NOT NULL
+          AND v_target_date BETWEEN c.tglstart AND COALESCE(c.tglend, c.tglstart)
+        )
+      )
+    ORDER BY
+      COALESCE(ki.canonical_kodekaryawan, NULLIF(TRIM(c.kodekaryawan), '')),
+      (NULLIF(TRIM(c.kodekaryawan), '') = COALESCE(ki.canonical_kodekaryawan, NULLIF(TRIM(c.kodekaryawan), ''))) DESC,
+      c.lasteditdate DESC NULLS LAST,
+      c.local_autonum DESC
+  ),
+  ijin_day AS (
+    SELECT DISTINCT ON (COALESCE(ki.canonical_kodekaryawan, NULLIF(TRIM(i.kodekaryawan), '')))
+      COALESCE(ki.canonical_kodekaryawan, NULLIF(TRIM(i.kodekaryawan), '')) AS canonical_kodekaryawan,
+      UPPER(TRIM(COALESCE(i.tagpresensi, ''))) AS tag_code,
+      COALESCE(NULLIF(TRIM(t.namatag), ''), NULLIF(TRIM(i.tagpresensi), ''), 'IJIN') AS tag_label,
+      NULLIF(TRIM(i.keterangan), '') AS keterangan
+    FROM public.hrd_presensi_ijin i
+    LEFT JOIN karyawan_identity ki
+      ON ki.kodekaryawan = NULLIF(TRIM(i.kodekaryawan), '')
+    LEFT JOIN public.hrd_presensi_tag t
+      ON t.kode_outlet = i.kode_outlet
+     AND UPPER(TRIM(COALESCE(t.tagid, ''))) = UPPER(TRIM(COALESCE(i.tagpresensi, '')))
+    WHERE i.kode_outlet = v_target_outlet
+      AND i.is_cancelled = false
+      AND NULLIF(TRIM(i.kodekaryawan), '') IS NOT NULL
+      AND i.tanggal = v_target_date
+    ORDER BY
+      COALESCE(ki.canonical_kodekaryawan, NULLIF(TRIM(i.kodekaryawan), '')),
+      (NULLIF(TRIM(i.kodekaryawan), '') = COALESCE(ki.canonical_kodekaryawan, NULLIF(TRIM(i.kodekaryawan), ''))) DESC,
+      i.lasteditdate DESC NULLS LAST,
+      i.local_autonum DESC
+  ),
+  trans_day_base AS (
+    SELECT
+      NULLIF(TRIM(m.kodekaryawan), '') AS tx_kodekaryawan,
+      COALESCE(ki.canonical_kodekaryawan, NULLIF(TRIM(m.kodekaryawan), '')) AS canonical_kodekaryawan,
+      CASE
+        WHEN ki.departemen IN ('TB', 'TR') THEN ki.departemen
+        WHEN UPPER(TRIM(COALESCE(m.typejasa, ''))) IN ('BM', 'TB') THEN 'TB'
+        WHEN UPPER(TRIM(COALESCE(m.typejasa, ''))) IN ('RF', 'TR') THEN 'TR'
+        ELSE NULL
+      END AS tx_departemen,
+      m.trans_id,
+      m.start_time,
+      m.end_time,
+      m.nama_customer,
+      m.room_id,
+      m.status_trans,
+      m.byrequest,
+      m.typejasa,
+      m.rcpt
+    FROM public.ot_pos_trans_master m
+    LEFT JOIN karyawan_identity ki
+      ON ki.kodekaryawan = NULLIF(TRIM(m.kodekaryawan), '')
+    WHERE m.kode_outlet = v_target_outlet
+      AND m.tanggal = v_target_date
+      AND NULLIF(TRIM(m.kodekaryawan), '') IS NOT NULL
+  ),
+  trans_day AS (
+    SELECT
+      tb.*,
+      CASE
+        WHEN tb.tx_departemen = 'TB' THEN 'BM'
+        WHEN tb.tx_departemen = 'TR' THEN 'RF'
+        ELSE NULL
+      END AS tx_service_label
+    FROM trans_day_base tb
+  ),
+  flow_base AS (
+    SELECT
+      d.kodekaryawan,
+      COALESCE(d.idkaryawan, '') AS idkaryawan,
+      COALESCE(d.namakaryawan, d.kodekaryawan) AS namakaryawan,
+      d.departemen,
+      ki.primary_kodekaryawan,
+      COALESCE(ki.canonical_kodekaryawan, NULLIF(TRIM(d.kodekaryawan), '')) AS canonical_kodekaryawan,
+      COALESCE(cm.is_dual_competency, false) AS is_dual_competency,
+      sib.linked_kodekaryawan,
+      sib.linked_departemen,
+      COALESCE(TRIM(d.ngroup), '') AS ngroup,
+      COALESCE(TRIM(d.noslot), '') AS noslot,
+      CASE
+        WHEN TRIM(COALESCE(d.ngroup, '')) ~ '^[0-9]+$' THEN TRIM(d.ngroup)::integer
+        ELSE NULL
+      END AS group_num,
+      CASE
+        WHEN TRIM(COALESCE(d.noslot, '')) ~ '^[0-9]+$' THEN TRIM(d.noslot)::integer
+        ELSE NULL
+      END AS slot_num,
+      att.fp_in,
+      att.fp_out,
+      CASE
+        WHEN att.fp_in IS NOT NULL THEN to_char(att.fp_in AT TIME ZONE 'Asia/Jakarta', 'HH24:MI')
+        ELSE NULL
+      END AS fp_in_wib,
+      CASE
+        WHEN att.fp_out IS NOT NULL THEN to_char(att.fp_out AT TIME ZONE 'Asia/Jakarta', 'HH24:MI')
+        ELSE NULL
+      END AS fp_out_wib,
+      CASE
+        WHEN att.fp_in IS NULL AND att.fp_out IS NULL THEN 'ABSENT'
+        WHEN att.fp_in IS NOT NULL AND att.fp_out IS NOT NULL
+          AND EXTRACT(EPOCH FROM (att.fp_out - att.fp_in)) >= 7200 THEN 'CLOCKED_OUT'
+        ELSE 'PRESENT'
+      END AS attendance_status,
+      (att.fp_in IS NOT NULL OR att.fp_out IS NOT NULL) AS has_absen,
+      CASE
+        WHEN COALESCE(att.fp_in, att.fp_out) IS NOT NULL
+          THEN (COALESCE(att.fp_in, att.fp_out) AT TIME ZONE 'Asia/Jakarta')::time
+        ELSE NULL::time
+      END AS earliest_absen_time,
+      (jd.canonical_kodekaryawan IS NOT NULL) AS has_jadwal,
+      COALESCE(jd.is_off, false) AS jadwal_is_off,
+      CASE
+        WHEN jd.canonical_kodekaryawan IS NULL THEN 'NO_JADWAL'
+        WHEN COALESCE(jd.is_off, false) THEN 'OFF'
+        ELSE 'SCHEDULED'
+      END AS jadwal_status,
+      jd.shift_name AS jadwal_shift_name,
+      jd.jadwal_jmasuk,
+      jd.jadwal_jkeluar,
+      CASE
+        WHEN (att.fp_in IS NOT NULL OR att.fp_out IS NOT NULL) THEN
+          CASE
+            WHEN idj.canonical_kodekaryawan IS NOT NULL THEN 'IJIN'
+            WHEN cd.canonical_kodekaryawan IS NOT NULL THEN 'CUTI'
+            ELSE NULL
+          END
+        ELSE
+          CASE
+            WHEN cd.canonical_kodekaryawan IS NOT NULL THEN 'CUTI'
+            WHEN idj.canonical_kodekaryawan IS NOT NULL THEN 'IJIN'
+            ELSE NULL
+          END
+      END AS leave_type,
+      CASE
+        WHEN (att.fp_in IS NOT NULL OR att.fp_out IS NOT NULL) THEN
+          COALESCE(idj.tag_code, cd.tag_code)
+        ELSE
+          COALESCE(cd.tag_code, idj.tag_code)
+      END AS leave_tag,
+      CASE
+        WHEN (att.fp_in IS NOT NULL OR att.fp_out IS NOT NULL) THEN
+          COALESCE(idj.tag_label, cd.tag_label)
+        ELSE
+          COALESCE(cd.tag_label, idj.tag_label)
+      END AS leave_label,
+      CASE
+        WHEN (att.fp_in IS NOT NULL OR att.fp_out IS NOT NULL) THEN
+          COALESCE(idj.keterangan, cd.keterangan)
+        ELSE
+          COALESCE(cd.keterangan, idj.keterangan)
+      END AS leave_note,
+      tr.guests,
+      tr.total_guests,
+      tr.own_dept_guests,
+      GREATEST(0, tr.total_guests - tr.own_dept_guests)::integer AS cross_dept_guests,
+      tr.active_started_count
+    FROM public.ot_pos_tr_flow_detail d
+    LEFT JOIN karyawan_identity ki
+      ON ki.kodekaryawan = NULLIF(TRIM(d.kodekaryawan), '')
+    LEFT JOIN canonical_meta cm
+      ON cm.canonical_kodekaryawan = COALESCE(ki.canonical_kodekaryawan, NULLIF(TRIM(d.kodekaryawan), ''))
+    LEFT JOIN LATERAL (
+      SELECT
+        ki2.kodekaryawan AS linked_kodekaryawan,
+        ki2.departemen AS linked_departemen
+      FROM karyawan_identity ki2
+      WHERE ki2.canonical_kodekaryawan = COALESCE(ki.canonical_kodekaryawan, NULLIF(TRIM(d.kodekaryawan), ''))
+        AND ki2.kodekaryawan <> NULLIF(TRIM(d.kodekaryawan), '')
+      ORDER BY
+        CASE WHEN ki2.primary_kodekaryawan IS NULL THEN 0 ELSE 1 END,
+        ki2.kodekaryawan ASC
+      LIMIT 1
+    ) sib ON true
+    LEFT JOIN LATERAL (
+      SELECT
+        MIN(ad.fp_in) AS fp_in,
+        MAX(ad.fp_out) AS fp_out
+      FROM absen_day ad
+      WHERE ad.canonical_kodekaryawan = COALESCE(ki.canonical_kodekaryawan, NULLIF(TRIM(d.kodekaryawan), ''))
+         OR (
+           ad.canonical_kodekaryawan IS NULL
+           AND NULLIF(TRIM(d.idkaryawan), '') IS NOT NULL
+           AND ad.id_karyawan = NULLIF(TRIM(d.idkaryawan), '')
+         )
+    ) att ON true
+    LEFT JOIN jadwal_day jd
+      ON jd.canonical_kodekaryawan = COALESCE(ki.canonical_kodekaryawan, NULLIF(TRIM(d.kodekaryawan), ''))
+    LEFT JOIN cuti_day cd
+      ON cd.canonical_kodekaryawan = COALESCE(ki.canonical_kodekaryawan, NULLIF(TRIM(d.kodekaryawan), ''))
+    LEFT JOIN ijin_day idj
+      ON idj.canonical_kodekaryawan = COALESCE(ki.canonical_kodekaryawan, NULLIF(TRIM(d.kodekaryawan), ''))
+    LEFT JOIN LATERAL (
+      SELECT
+        COALESCE(
+          jsonb_agg(
+            jsonb_build_object(
+              'trans_id', td.trans_id,
+              'start_time', CASE WHEN td.start_time IS NOT NULL THEN to_char(td.start_time, 'HH24:MI:SS') ELSE NULL END,
+              'end_time', CASE WHEN td.end_time IS NOT NULL THEN to_char(td.end_time, 'HH24:MI:SS') ELSE NULL END,
+              'nama_customer', td.nama_customer,
+              'room_id', td.room_id,
+              'status_trans', td.status_trans,
+              'byrequest', td.byrequest,
+              'typejasa', td.typejasa,
+              'rcpt', td.rcpt,
+              'guest_kodekaryawan', td.tx_kodekaryawan,
+              'guest_departemen', td.tx_departemen,
+              'guest_service_label', td.tx_service_label,
+              'is_cross_dept', (td.tx_departemen IS NOT NULL AND td.tx_departemen <> UPPER(TRIM(d.departemen)))
+            )
+            ORDER BY td.start_time ASC NULLS LAST, td.trans_id ASC
+          ),
+          '[]'::jsonb
+        ) AS guests,
+        COUNT(*)::integer AS total_guests,
+        COUNT(*) FILTER (WHERE td.tx_kodekaryawan = NULLIF(TRIM(d.kodekaryawan), ''))::integer AS own_dept_guests,
+        COUNT(*) FILTER (WHERE UPPER(COALESCE(td.status_trans, '')) = 'STARTED')::integer AS active_started_count
+      FROM trans_day td
+      WHERE td.canonical_kodekaryawan = COALESCE(ki.canonical_kodekaryawan, NULLIF(TRIM(d.kodekaryawan), ''))
+    ) tr ON true
+    WHERE d.kode_outlet = v_target_outlet
+      AND d.departemen IN ('TB', 'TR')
+  ),
+  therapist_shift_jmasuk AS (
+    SELECT DISTINCT fb.jadwal_jmasuk AS candidate_jmasuk
+    FROM flow_base fb
+    WHERE fb.has_jadwal = true
+      AND fb.jadwal_is_off = false
+      AND fb.jadwal_jmasuk IS NOT NULL
+  ),
+  shift_candidates AS (
+    SELECT candidate_jmasuk
+    FROM therapist_shift_jmasuk
+    UNION
+    SELECT DISTINCT s.jmasuk AS candidate_jmasuk
+    FROM public.hrd_master_shift s
+    WHERE NOT EXISTS (SELECT 1 FROM therapist_shift_jmasuk)
+      AND s.kode_outlet = v_target_outlet
+      AND UPPER(COALESCE(s.aktif, 'Y')) = 'Y'
+      AND UPPER(TRIM(COALESCE(s.namashift, ''))) <> 'OFF'
+      AND s.jmasuk IS NOT NULL
+      AND s.jmasuk <> '00:00:00'::time
+  ),
+  flow_calc AS (
+    SELECT
+      fb.*,
+      CASE
+        WHEN fb.has_absen = true
+          OR (fb.has_jadwal AND NOT fb.jadwal_is_off AND fb.jadwal_jmasuk IS NOT NULL AND fb.leave_type IS NULL)
+          THEN 0
+        WHEN NOT fb.has_absen AND fb.leave_type IS NOT NULL THEN 1
+        WHEN NOT fb.has_absen AND fb.has_jadwal AND fb.jadwal_is_off THEN 2
+        ELSE 3
+      END AS sort_bucket,
+      CASE
+        WHEN fb.has_jadwal AND NOT fb.jadwal_is_off AND fb.jadwal_jmasuk IS NOT NULL
+          THEN fb.jadwal_jmasuk
+        WHEN fb.has_absen = true
+          THEN near.candidate_jmasuk
+        ELSE NULL::time
+      END AS effective_jmasuk,
+      (
+        fb.has_absen = true
+        AND (NOT fb.has_jadwal OR fb.jadwal_is_off OR fb.jadwal_jmasuk IS NULL)
+        AND near.candidate_jmasuk IS NOT NULL
+      ) AS is_nearest_jmasuk
+    FROM flow_base fb
+    LEFT JOIN LATERAL (
+      SELECT sc.candidate_jmasuk
+      FROM shift_candidates sc
+      WHERE fb.has_absen = true
+        AND (NOT fb.has_jadwal OR fb.jadwal_is_off OR fb.jadwal_jmasuk IS NULL)
+        AND fb.earliest_absen_time IS NOT NULL
+      ORDER BY
+        ABS(EXTRACT(EPOCH FROM (fb.earliest_absen_time - sc.candidate_jmasuk))) ASC,
+        sc.candidate_jmasuk ASC
+      LIMIT 1
+    ) near ON true
+  ),
+  flow_enriched AS (
+    SELECT
+      fc.*,
+      CASE
+        WHEN fc.jadwal_jmasuk IS NOT NULL THEN to_char(fc.jadwal_jmasuk, 'HH24:MI')
+        ELSE NULL
+      END AS jadwal_jmasuk_wib,
+      CASE
+        WHEN fc.jadwal_jkeluar IS NOT NULL THEN to_char(fc.jadwal_jkeluar, 'HH24:MI')
+        ELSE NULL
+      END AS jadwal_jkeluar_wib,
+      CASE
+        WHEN fc.effective_jmasuk IS NOT NULL THEN to_char(fc.effective_jmasuk, 'HH24:MI')
+        ELSE NULL
+      END AS effective_jmasuk_wib,
+      CASE
+        WHEN fc.sort_bucket = 0 AND fc.effective_jmasuk IS NOT NULL
+          THEN to_char(fc.effective_jmasuk, 'HH24:MI')
+        WHEN fc.sort_bucket = 0
+          THEN 'HADIR_NO_SHIFT'
+        ELSE 'INACTIVE'
+      END AS shift_group_key
+    FROM flow_calc fc
+  ),
+  active_started_summary AS (
+    SELECT COUNT(DISTINCT td2.trans_id)::integer AS total_active_started
+    FROM trans_day td2
+    WHERE UPPER(COALESCE(td2.status_trans, '')) = 'STARTED'
+      AND EXISTS (
+        SELECT 1
+        FROM flow_enriched fe
+        WHERE fe.canonical_kodekaryawan = td2.canonical_kodekaryawan
+      )
+  )
+  SELECT
+    COALESCE((
+      SELECT jsonb_agg(
+        jsonb_build_object(
+          'kodekaryawan', f.kodekaryawan,
+          'idkaryawan', f.idkaryawan,
+          'namakaryawan', f.namakaryawan,
+          'departemen', f.departemen,
+          'primary_kodekaryawan', f.primary_kodekaryawan,
+          'canonical_kodekaryawan', f.canonical_kodekaryawan,
+          'is_dual_competency', f.is_dual_competency,
+          'linked_kodekaryawan', f.linked_kodekaryawan,
+          'linked_departemen', f.linked_departemen,
+          'ngroup', f.ngroup,
+          'noslot', f.noslot,
+          'attendance_status', f.attendance_status,
+          'fp_in', f.fp_in,
+          'fp_out', f.fp_out,
+          'fp_in_wib', f.fp_in_wib,
+          'fp_out_wib', f.fp_out_wib,
+          'jadwal_status', f.jadwal_status,
+          'jadwal_shift_name', f.jadwal_shift_name,
+          'jadwal_jmasuk_wib', f.jadwal_jmasuk_wib,
+          'jadwal_jkeluar_wib', f.jadwal_jkeluar_wib,
+          'effective_jmasuk_wib', f.effective_jmasuk_wib,
+          'is_nearest_jmasuk', f.is_nearest_jmasuk,
+          'shift_group_key', f.shift_group_key,
+          'sort_bucket', f.sort_bucket,
+          'leave_type', f.leave_type,
+          'leave_tag', f.leave_tag,
+          'leave_label', f.leave_label,
+          'leave_note', f.leave_note,
+          'total_guests', f.total_guests,
+          'own_dept_guests', f.own_dept_guests,
+          'cross_dept_guests', f.cross_dept_guests,
+          'active_started_count', f.active_started_count,
+          'guests', f.guests
+        )
+        ORDER BY
+          f.sort_bucket ASC,
+          f.effective_jmasuk ASC NULLS LAST,
+          CASE WHEN v_status_slot = 0 THEN f.slot_num ELSE NULL END ASC NULLS LAST,
+          CASE WHEN v_status_slot = 0 THEN COALESCE(NULLIF(f.noslot, ''), 'zzzzzz') ELSE '' END ASC,
+          CASE WHEN v_status_slot = 1 THEN f.slot_num ELSE NULL END DESC NULLS LAST,
+          CASE WHEN v_status_slot = 1 THEN f.noslot ELSE '' END DESC,
+          f.fp_in ASC NULLS LAST,
+          f.group_num ASC NULLS LAST,
+          COALESCE(NULLIF(f.ngroup, ''), 'zzzzzz') ASC,
+          f.namakaryawan ASC,
+          f.kodekaryawan ASC
+      )
+      FROM flow_enriched f
+      WHERE f.departemen = 'TB'
+    ), '[]'::jsonb),
+    COALESCE((
+      SELECT jsonb_agg(
+        jsonb_build_object(
+          'kodekaryawan', f.kodekaryawan,
+          'idkaryawan', f.idkaryawan,
+          'namakaryawan', f.namakaryawan,
+          'departemen', f.departemen,
+          'primary_kodekaryawan', f.primary_kodekaryawan,
+          'canonical_kodekaryawan', f.canonical_kodekaryawan,
+          'is_dual_competency', f.is_dual_competency,
+          'linked_kodekaryawan', f.linked_kodekaryawan,
+          'linked_departemen', f.linked_departemen,
+          'ngroup', f.ngroup,
+          'noslot', f.noslot,
+          'attendance_status', f.attendance_status,
+          'fp_in', f.fp_in,
+          'fp_out', f.fp_out,
+          'fp_in_wib', f.fp_in_wib,
+          'fp_out_wib', f.fp_out_wib,
+          'jadwal_status', f.jadwal_status,
+          'jadwal_shift_name', f.jadwal_shift_name,
+          'jadwal_jmasuk_wib', f.jadwal_jmasuk_wib,
+          'jadwal_jkeluar_wib', f.jadwal_jkeluar_wib,
+          'effective_jmasuk_wib', f.effective_jmasuk_wib,
+          'is_nearest_jmasuk', f.is_nearest_jmasuk,
+          'shift_group_key', f.shift_group_key,
+          'sort_bucket', f.sort_bucket,
+          'leave_type', f.leave_type,
+          'leave_tag', f.leave_tag,
+          'leave_label', f.leave_label,
+          'leave_note', f.leave_note,
+          'total_guests', f.total_guests,
+          'own_dept_guests', f.own_dept_guests,
+          'cross_dept_guests', f.cross_dept_guests,
+          'active_started_count', f.active_started_count,
+          'guests', f.guests
+        )
+        ORDER BY
+          f.sort_bucket ASC,
+          f.effective_jmasuk ASC NULLS LAST,
+          CASE WHEN v_status_slot = 0 THEN f.slot_num ELSE NULL END ASC NULLS LAST,
+          CASE WHEN v_status_slot = 0 THEN COALESCE(NULLIF(f.noslot, ''), 'zzzzzz') ELSE '' END ASC,
+          CASE WHEN v_status_slot = 1 THEN f.slot_num ELSE NULL END DESC NULLS LAST,
+          CASE WHEN v_status_slot = 1 THEN f.noslot ELSE '' END DESC,
+          f.fp_in ASC NULLS LAST,
+          f.group_num ASC NULLS LAST,
+          COALESCE(NULLIF(f.ngroup, ''), 'zzzzzz') ASC,
+          f.namakaryawan ASC,
+          f.kodekaryawan ASC
+      )
+      FROM flow_enriched f
+      WHERE f.departemen = 'TR'
+    ), '[]'::jsonb),
+    COUNT(*) FILTER (WHERE f.departemen = 'TB')::integer,
+    COUNT(*) FILTER (WHERE f.departemen = 'TB' AND f.attendance_status = 'PRESENT')::integer,
+    COALESCE(SUM(f.own_dept_guests) FILTER (WHERE f.departemen = 'TB'), 0)::integer,
+    COUNT(*) FILTER (WHERE f.departemen = 'TR')::integer,
+    COUNT(*) FILTER (WHERE f.departemen = 'TR' AND f.attendance_status = 'PRESENT')::integer,
+    COALESCE(SUM(f.own_dept_guests) FILTER (WHERE f.departemen = 'TR'), 0)::integer,
+    COALESCE((SELECT ass.total_active_started FROM active_started_summary ass), 0)::integer
+  INTO
+    v_bm_rows,
+    v_rf_rows,
+    v_bm_therapists,
+    v_bm_present,
+    v_bm_guests,
+    v_rf_therapists,
+    v_rf_present,
+    v_rf_guests,
+    v_total_active_started
+  FROM flow_enriched f;
+
+  RETURN jsonb_build_object(
+    'kode_outlet', v_target_outlet,
+    'name_outlet', COALESCE(v_name_outlet, v_target_outlet),
+    'tanggal', v_target_date,
+    'today_wib', v_today_wib,
+    'is_outlet_locked', v_is_locked,
+    'master', jsonb_build_object(
+      'status_slot', v_status_slot,
+      'direction', CASE WHEN v_status_slot = 0 THEN 'ASC' ELSE 'DESC' END,
+      'label', CASE WHEN v_status_slot = 0 THEN 'ATAS' ELSE 'BAWAH' END,
+      'source', v_source,
+      'master_found', v_master_found,
+      'updated_by', v_updated_by,
+      'updated_at', v_updated_at
+    ),
+    'summary', jsonb_build_object(
+      'bm_therapists', COALESCE(v_bm_therapists, 0),
+      'bm_present', COALESCE(v_bm_present, 0),
+      'bm_guests', COALESCE(v_bm_guests, 0),
+      'rf_therapists', COALESCE(v_rf_therapists, 0),
+      'rf_present', COALESCE(v_rf_present, 0),
+      'rf_guests', COALESCE(v_rf_guests, 0),
+      'total_active_started', COALESCE(v_total_active_started, 0)
+    ),
+    'bm_rows', COALESCE(v_bm_rows, '[]'::jsonb),
+    'rf_rows', COALESCE(v_rf_rows, '[]'::jsonb)
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.get_pos_therapist_flow(TEXT, DATE) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.get_pos_therapist_flow(TEXT, DATE) TO authenticated, service_role;
+
+NOTIFY pgrst, 'reload schema';
