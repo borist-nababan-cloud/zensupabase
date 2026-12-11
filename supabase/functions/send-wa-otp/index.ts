@@ -50,7 +50,7 @@ Deno.serve(async (req: Request) => {
   try {
     const supabaseUrl = Deno.env.get('SUPABASE_URL')
     const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')
-    const fonnteToken = Deno.env.get('FONNTE_TOKEN')
+    const fonnteToken = (Deno.env.get('FONNTE_TOKEN') || '').trim()
 
     if (!supabaseUrl || !serviceRoleKey || !fonnteToken) {
       return jsonResponse({ error: 'Server WhatsApp OTP configuration is incomplete.' }, 500)
@@ -148,13 +148,17 @@ Deno.serve(async (req: Request) => {
     const otpHash = await sha256Hex(`${authUserId}:${normalizedPhone}:${otpCode}`)
     const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString()
 
-    const { error: insertErr } = await supabaseAdmin.from('web_wa_otp_requests').insert({
-      auth_user_id: authUserId,
-      member_id: member.id,
-      phone_wa: normalizedPhone,
-      otp_hash: otpHash,
-      expires_at: expiresAt,
-    })
+    const { data: insertedOtp, error: insertErr } = await supabaseAdmin
+      .from('web_wa_otp_requests')
+      .insert({
+        auth_user_id: authUserId,
+        member_id: member.id,
+        phone_wa: normalizedPhone,
+        otp_hash: otpHash,
+        expires_at: expiresAt,
+      })
+      .select('id')
+      .single()
 
     if (insertErr) {
       return jsonResponse({ error: 'Failed to create OTP request.' }, 500)
@@ -173,21 +177,61 @@ Deno.serve(async (req: Request) => {
       countryCode: '62',
     })
 
-    const fonnteRes = await fetch('https://api.fonnte.com/send', {
-      method: 'POST',
-      headers: {
-        Authorization: fonnteToken,
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
-      body: formBody.toString(),
-    })
+    const rollbackOtpRow = async () => {
+      if (insertedOtp?.id) {
+        await supabaseAdmin
+          .from('web_wa_otp_requests')
+          .delete()
+          .eq('id', insertedOtp.id)
+      }
+    }
+
+    let fonnteRes: Response
+    try {
+      fonnteRes = await fetch('https://api.fonnte.com/send', {
+        method: 'POST',
+        headers: {
+          Authorization: fonnteToken,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: formBody.toString(),
+      })
+    } catch (fetchErr) {
+      const reason =
+        fetchErr instanceof Error ? fetchErr.message : 'Network error calling Fonnte API.'
+      await rollbackOtpRow()
+      console.error(
+        '[send-wa-otp] Fonnte send failed:',
+        JSON.stringify({
+          http_status: null,
+          fonnte_status: false,
+          reason,
+          member_id: member.id,
+        })
+      )
+      return jsonResponse(
+        { error: reason || 'Failed to send WhatsApp OTP via Fonnte.' },
+        502
+      )
+    }
 
     const fonnteData = await fonnteRes.json().catch(() => ({}))
     if (!fonnteRes.ok || fonnteData?.status === false) {
-      return jsonResponse(
-        { error: fonnteData?.reason || 'Failed to send WhatsApp OTP via Fonnte.' },
-        502
+      const reason =
+        typeof fonnteData?.reason === 'string' && fonnteData.reason.trim()
+          ? fonnteData.reason.trim()
+          : 'Failed to send WhatsApp OTP via Fonnte.'
+      await rollbackOtpRow()
+      console.error(
+        '[send-wa-otp] Fonnte send failed:',
+        JSON.stringify({
+          http_status: fonnteRes.status,
+          fonnte_status: fonnteData?.status ?? null,
+          reason,
+          member_id: member.id,
+        })
       )
+      return jsonResponse({ error: reason }, 502)
     }
 
     return jsonResponse({
