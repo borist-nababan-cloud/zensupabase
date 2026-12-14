@@ -11,11 +11,13 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
 type NotificationChannel = 'WHATSAPP' | 'EMAIL'
+type NotificationProvider = 'OUTLET_WA_BRIDGE' | 'FONNTE' | 'N8N_WEBHOOK'
 
 interface ChannelDispatchResult {
   status: 'SENT' | 'FAILED' | 'SKIPPED' | 'ALREADY_SENT'
   recipient: string | null
   error: string | null
+  provider?: NotificationProvider | null
 }
 
 interface GuestRow {
@@ -106,6 +108,25 @@ function normalizeValidPosWhatsapp(raw: unknown): string | null {
   }
 
   return null
+}
+
+function isValidUuid(val: unknown): val is string {
+  return (
+    typeof val === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val.trim())
+  )
+}
+
+function getOutletTzLabel(city?: string | null, province?: string | null): 'WITA' | 'WIB' {
+  const combined = `${city || ''} ${province || ''}`.toLowerCase()
+  if (
+    /bali|denpasar|badung|gianyar|tabanan|buleleng|klungkung|karangasem|bangli|jembrana|makassar|sulawesi|manado|balikpapan|samarinda|kalimantan timur|kalimantan selatan|banjarmasin|lombok|mataram|nusa tenggara|kupang/.test(
+      combined
+    )
+  ) {
+    return 'WITA'
+  }
+  return 'WIB'
 }
 
 function toFonnteTarget(normalizedWa: string): { target: string; countryCode: string } {
@@ -360,7 +381,7 @@ Deno.serve(async (req: Request) => {
     // 2. Strict Role 19 (Reception) check
     const { data: userProfile, error: profileErr } = await supabaseAdmin
       .from('users_profile')
-      .select('uid, user_role, kode_outlet')
+      .select('uid, user_role, kode_outlet, full_name, email')
       .eq('uid', callerUid)
       .maybeSingle()
 
@@ -375,6 +396,10 @@ Deno.serve(async (req: Request) => {
     }
 
     const userOutlet = (userProfile.kode_outlet || '').trim()
+    const callerName =
+      (userProfile.full_name && String(userProfile.full_name).trim()) ||
+      (userProfile.email && String(userProfile.email).trim()) ||
+      'Resepsionis Cabang'
     if (!userOutlet) {
       return jsonResponse(
         { error: 'Kode outlet belum terdaftar pada profil resepsionis Anda.' },
@@ -393,7 +418,16 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: 'booking_id wajib berupa UUID yang valid.' }, 400)
     }
 
+    const notificationType: 'CONFIRMATION' | 'REMINDER' =
+      String(body.notification_type || 'CONFIRMATION').trim().toUpperCase() === 'REMINDER'
+        ? 'REMINDER'
+        : 'CONFIRMATION'
+    const customMessage = typeof body.custom_message === 'string' ? body.custom_message.trim() : ''
+    const reminderPreset = String(body.reminder_preset || 'ONE_HOUR').trim().toUpperCase()
     const forceResend = Boolean(body.force_resend)
+    const preferredChatId = isValidUuid(body.preferred_chat_id)
+      ? body.preferred_chat_id.trim()
+      : null
     const rawChannels = Array.isArray(body.channels) ? body.channels : ['WHATSAPP', 'EMAIL']
     const channels: NotificationChannel[] = []
     for (const ch of rawChannels) {
@@ -437,7 +471,7 @@ Deno.serve(async (req: Request) => {
         .order('guest_order', { ascending: true }),
       supabaseAdmin
         .from('master_outlet')
-        .select('kode_outlet, name_outlet, alamat, city, no_telp, no_wa, email')
+        .select('kode_outlet, name_outlet, alamat, city, province, no_telp, no_wa, email')
         .eq('kode_outlet', booking.kode_outlet)
         .maybeSingle(),
       supabaseAdmin
@@ -489,6 +523,7 @@ Deno.serve(async (req: Request) => {
         : null
     const dateLabel = formatDateIndo(booking.booking_date)
     const timeLabel = formatTimeWib(booking.booking_time)
+    const tzLabel = getOutletTzLabel(outlet?.city, outlet?.province)
     const guestCount = guests.length > 0 ? guests.length : Number(booking.guest_count) || 1
     const bookingNotes =
       booking.notes && String(booking.notes).trim() ? String(booking.notes).trim() : null
@@ -500,7 +535,8 @@ Deno.serve(async (req: Request) => {
       channel: NotificationChannel
       recipient: string | null
       status: 'SENT' | 'FAILED' | 'SKIPPED'
-      provider: 'FONNTE' | 'N8N_WEBHOOK'
+      provider: NotificationProvider
+      notificationType?: 'CONFIRMATION' | 'REMINDER'
       errorMessage?: string | null
       providerResponse?: unknown
       sentAt?: string | null
@@ -510,6 +546,7 @@ Deno.serve(async (req: Request) => {
         request_id: linkedRequest?.id ?? null,
         kode_outlet: kodeOutlet,
         channel: params.channel,
+        notification_type: params.notificationType ?? notificationType,
         recipient: params.recipient,
         status: params.status,
         provider: params.provider,
@@ -521,6 +558,243 @@ Deno.serve(async (req: Request) => {
       })
     }
 
+    // 5B. Dedicated REMINDER dispatch (Outlet WA Bridge ONLY, Primary Contact ONLY, 15m Cooldown)
+    if (notificationType === 'REMINDER') {
+      if (String(booking.status || '').trim().toUpperCase() !== 'CONFIRMED') {
+        return jsonResponse(
+          { error: 'Pengingat WhatsApp hanya dapat dikirim untuk booking berstatus Terkonfirmasi.' },
+          400
+        )
+      }
+
+      const COOLDOWN_MS = 15 * 60 * 1000
+      const { data: lastReminder } = await supabaseAdmin
+        .from('web_booking_notification_logs')
+        .select('id, sent_at')
+        .eq('booking_id', booking.id)
+        .eq('notification_type', 'REMINDER')
+        .eq('channel', 'WHATSAPP')
+        .eq('status', 'SENT')
+        .order('sent_at', { ascending: false })
+        .limit(1)
+        .maybeSingle()
+
+      if (lastReminder?.sent_at) {
+        const lastSentMs = new Date(lastReminder.sent_at).getTime()
+        if (!Number.isNaN(lastSentMs)) {
+          const elapsedMs = Date.now() - lastSentMs
+          if (elapsedMs < COOLDOWN_MS) {
+            const remainingMin = Math.max(1, Math.ceil((COOLDOWN_MS - elapsedMs) / 60000))
+            return jsonResponse(
+              {
+                error: `Pengingat untuk booking ini baru saja dikirim. Tunggu ${remainingMin} menit lagi sebelum mengirim ulang.`,
+                cooldown_remaining_minutes: remainingMin,
+              },
+              429
+            )
+          }
+        }
+      }
+
+      const normalizedWa = normalizeValidPosWhatsapp(
+        booking.contact_phone_wa || member?.phone_wa
+      )
+      if (!normalizedWa) {
+        return jsonResponse(
+          { error: 'Nomor WhatsApp pemesan utama tidak tersedia atau tidak valid.' },
+          400
+        )
+      }
+
+      const bridgeUrl = (Deno.env.get('WA_BRIDGE_URL') || '').trim().replace(/\/+$/, '')
+      const bridgeSecret = (Deno.env.get('WA_BRIDGE_SECRET') || '').trim()
+      if (!bridgeUrl || !bridgeSecret) {
+        return jsonResponse(
+          {
+            error:
+              'WhatsApp Outlet belum terhubung. Silakan hubungkan (Scan QR) di menu CRM > WhatsApp Outlet terlebih dahulu.',
+          },
+          409
+        )
+      }
+
+      const { data: sessionRow, error: sessionErr } = await supabaseAdmin
+        .from('crm_wa_sessions')
+        .select('status, wa_phone')
+        .eq('kode_outlet', kodeOutlet)
+        .maybeSingle()
+
+      if (sessionErr || sessionRow?.status !== 'CONNECTED') {
+        return jsonResponse(
+          {
+            error:
+              'WhatsApp Outlet belum terhubung. Silakan hubungkan (Scan QR) di menu CRM > WhatsApp Outlet terlebih dahulu.',
+          },
+          409
+        )
+      }
+
+      if (customMessage.length > 2000) {
+        return jsonResponse(
+          { error: 'Pesan pengingat maksimal 2000 karakter.' },
+          400
+        )
+      }
+
+      let reminderText = customMessage
+      if (!reminderText) {
+        const guestSummary =
+          guests.length > 0
+            ? guests
+                .map((g, idx) => {
+                  const gService = formatServiceLabel(g.service_type)
+                  return `${idx + 1}. ${g.guest_name} — ${gService}`
+                })
+                .join('\n')
+            : `1. ${memberName} — ${guestCount} Tamu`
+
+        if (reminderPreset === 'FIFTEEN_MINUTES') {
+          reminderText = [
+            '*ZEN FAMILY SPA & REFLEXOLOGY*',
+            '*Pengingat Kedatangan (15 Menit Lagi)*',
+            '',
+            `Halo *${memberName}*, sesi reservasi Anda di *${cleanOutletName}* akan segera dimulai sekitar 15 menit lagi:`,
+            '',
+            `*No. Booking :* ${booking.booking_number}`,
+            `*Waktu :* ${dateLabel}, pukul ${timeLabel} ${tzLabel}`,
+            `*Jumlah Tamu :* ${guestCount} Orang`,
+            guestSummary,
+            ...(outletAddress ? [`*Alamat :* ${outletAddress}`] : []),
+            '',
+            'Ruang perawatan sedang kami siapkan. Mohon balas pesan ini apabila Anda mengalami keterlambatan di perjalanan.',
+          ].join('\n')
+        } else if (reminderPreset === 'LATE') {
+          reminderText = [
+            '*ZEN FAMILY SPA & REFLEXOLOGY*',
+            '*Konfirmasi Kehadiran Tamu*',
+            '',
+            `Halo *${memberName}*, resepsionis kami di *${cleanOutletName}* ingin mengonfirmasi kehadiran untuk reservasi Anda:`,
+            '',
+            `*No. Booking :* ${booking.booking_number}`,
+            `*Jadwal :* ${dateLabel}, pukul ${timeLabel} ${tzLabel}`,
+            `*Jumlah Tamu :* ${guestCount} Orang`,
+            '',
+            'Apakah Anda sudah dalam perjalanan menuju cabang kami? Silakan balas pesan ini apabila membutuhkan penyesuaian waktu agar kami dapat menyiapkan ruang dan terapis dengan baik.',
+          ].join('\n')
+        } else {
+          reminderText = [
+            '*ZEN FAMILY SPA & REFLEXOLOGY*',
+            '*Pengingat Kedatangan (1 Jam Lagi)*',
+            '',
+            `Halo *${memberName}*, kami mengingatkan bahwa jadwal reservasi Anda di *${cleanOutletName}* akan dimulai sekitar 1 jam lagi:`,
+            '',
+            `*No. Booking :* ${booking.booking_number}`,
+            `*Waktu :* ${dateLabel}, pukul ${timeLabel} ${tzLabel}`,
+            `*Jumlah Tamu :* ${guestCount} Orang`,
+            guestSummary,
+            ...(outletAddress ? [`*Alamat :* ${outletAddress}`] : []),
+            '',
+            'Mohon hadir 10–15 menit sebelum jadwal agar persiapan sesi Anda berjalan nyaman. Balas pesan ini jika ada kendala perjalanan.',
+          ].join('\n')
+        }
+      }
+
+      const { data: chatRow } = await supabaseAdmin
+        .from('crm_wa_chats')
+        .select('id, remote_jid')
+        .eq('kode_outlet', kodeOutlet)
+        .eq('phone_number', normalizedWa)
+        .order('last_message_at', { ascending: false })
+        .limit(1)
+        .maybeSingle()
+
+      const targetChatId = chatRow?.id ? String(chatRow.id) : ''
+      const targetRemoteJid = chatRow?.remote_jid ? String(chatRow.remote_jid) : normalizedWa
+
+      try {
+        const bridgeRes = await fetch(`${bridgeUrl}/api/messages/send-text`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Bridge-Secret': bridgeSecret,
+          },
+          body: JSON.stringify({
+            kode_outlet: kodeOutlet,
+            chat_id: targetChatId,
+            remote_jid: targetRemoteJid,
+            text: reminderText,
+            sent_by_user_id: callerUid,
+            sent_by_name: callerName,
+            sent_by_role: Number(userProfile.user_role),
+          }),
+          signal: AbortSignal.timeout(15000),
+        })
+
+        const bridgeData = await bridgeRes.json().catch(() => ({}))
+        if (!bridgeRes.ok) {
+          const reason =
+            typeof bridgeData?.error === 'string' && bridgeData.error.trim()
+              ? bridgeData.error.trim()
+              : `WhatsApp Outlet bridge mengembalikan HTTP ${bridgeRes.status}.`
+          await logDispatch({
+            channel: 'WHATSAPP',
+            recipient: normalizedWa,
+            status: 'FAILED',
+            provider: 'OUTLET_WA_BRIDGE',
+            notificationType: 'REMINDER',
+            errorMessage: reason,
+            providerResponse: {
+              preset: reminderPreset,
+              bridge: bridgeData,
+            },
+          })
+          return jsonResponse({ error: reason }, 502)
+        }
+
+        await logDispatch({
+          channel: 'WHATSAPP',
+          recipient: normalizedWa,
+          status: 'SENT',
+          provider: 'OUTLET_WA_BRIDGE',
+          notificationType: 'REMINDER',
+          providerResponse: {
+            preset: reminderPreset,
+            bridge: bridgeData,
+          },
+          sentAt: new Date().toISOString(),
+        })
+
+        return jsonResponse({
+          success: true,
+          booking_id: booking.id,
+          booking_number: booking.booking_number,
+          notification_type: 'REMINDER',
+          whatsapp: {
+            status: 'SENT',
+            recipient: normalizedWa,
+            error: null,
+            provider: 'OUTLET_WA_BRIDGE',
+          },
+          email: null,
+        })
+      } catch (bridgeErr) {
+        const reason =
+          bridgeErr instanceof Error
+            ? bridgeErr.message
+            : 'Gagal menghubungi WhatsApp Outlet bridge.'
+        await logDispatch({
+          channel: 'WHATSAPP',
+          recipient: normalizedWa,
+          status: 'FAILED',
+          provider: 'OUTLET_WA_BRIDGE',
+          notificationType: 'REMINDER',
+          errorMessage: reason,
+          providerResponse: { preset: reminderPreset },
+        })
+        return jsonResponse({ error: reason }, 502)
+      }
+    }
+
     // 6. Dispatch each requested channel independently
     for (const channel of channels) {
       if (!forceResend) {
@@ -528,6 +802,7 @@ Deno.serve(async (req: Request) => {
           .from('web_booking_notification_logs')
           .select('id, recipient')
           .eq('booking_id', booking.id)
+          .eq('notification_type', 'CONFIRMATION')
           .eq('channel', channel)
           .eq('status', 'SENT')
           .order('created_at', { ascending: false })
@@ -549,7 +824,7 @@ Deno.serve(async (req: Request) => {
           member?.phone_wa || booking.contact_phone_wa
         )
 
-        if (!normalizedWa) {
+        if (!normalizedWa && !preferredChatId) {
           const msg = 'Nomor WhatsApp penerima tidak tersedia atau tidak valid.'
           await logDispatch({
             channel: 'WHATSAPP',
@@ -558,21 +833,7 @@ Deno.serve(async (req: Request) => {
             provider: 'FONNTE',
             errorMessage: msg,
           })
-          results.WHATSAPP = { status: 'SKIPPED', recipient: null, error: msg }
-          continue
-        }
-
-        const fonnteToken = (Deno.env.get('FONNTE_TOKEN') || '').trim()
-        if (!fonnteToken) {
-          const msg = 'FONNTE_TOKEN belum dikonfigurasi pada server.'
-          await logDispatch({
-            channel: 'WHATSAPP',
-            recipient: normalizedWa,
-            status: 'FAILED',
-            provider: 'FONNTE',
-            errorMessage: msg,
-          })
-          results.WHATSAPP = { status: 'FAILED', recipient: normalizedWa, error: msg }
+          results.WHATSAPP = { status: 'SKIPPED', recipient: null, error: msg, provider: null }
           continue
         }
 
@@ -585,7 +846,7 @@ Deno.serve(async (req: Request) => {
               })
             : [`1. ${memberName} — ${guestCount} Tamu`]
 
-        const waMessageParts: string[] = [
+        const waCommonParts: string[] = [
           '*ZEN FAMILY SPA & REFLEXOLOGY*',
           '*Konfirmasi Reservasi Resmi*',
           '',
@@ -595,43 +856,205 @@ Deno.serve(async (req: Request) => {
           `*Cabang :* ${cleanOutletName}`,
         ]
         if (outletAddress) {
-          waMessageParts.push(`*Alamat :* ${outletAddress}`)
+          waCommonParts.push(`*Alamat :* ${outletAddress}`)
         }
-        waMessageParts.push(
+        waCommonParts.push(
           `*Tanggal :* ${dateLabel}`,
-          `*Jam Kedatangan :* ${timeLabel} WIB`,
+          `*Jam Kedatangan :* ${timeLabel} ${tzLabel}`,
           `*Jumlah Tamu :* ${guestCount} Orang`,
           '',
           '*Rincian Tamu & Layanan:*',
           ...guestLines
         )
         if (bookingNotes) {
-          waMessageParts.push('', `*Catatan :* ${bookingNotes}`)
+          waCommonParts.push('', `*Catatan :* ${bookingNotes}`)
         }
-        waMessageParts.push(
+        waCommonParts.push(
           '',
           `*Info Check-In :* Mohon hadir 10–15 menit sebelum jadwal dan tunjukkan Nomor Booking *${booking.booking_number}*${
             memberCode ? ` atau Kartu Member QR (*${memberCode}*)` : ''
           } kepada Resepsionis.`
         )
+
+        const waClosing =
+          'Terima kasih telah memilih Zen Family Spa & Reflexology. Kami menantikan kedatangan Anda.'
+
+        const waOutletParts: string[] = [
+          ...waCommonParts,
+          '',
+          '_Catatan: Untuk konfirmasi atau perubahan jadwal, silakan balas langsung pesan WhatsApp ini._',
+        ]
         if (outletContact) {
-          waMessageParts.push(
+          waOutletParts.push(`*Kontak Cabang :* ${outletContact}`)
+        }
+        waOutletParts.push('', waClosing)
+        const waMessageOutlet = waOutletParts.join('\n')
+
+        // Step A: Prioritize sending via logged-in Outlet WhatsApp Bridge (zen-wa-bridge)
+        const bridgeUrl = (Deno.env.get('WA_BRIDGE_URL') || '').trim().replace(/\/+$/, '')
+        const bridgeSecret = (Deno.env.get('WA_BRIDGE_SECRET') || '').trim()
+        let bridgeFallbackReason: string | null = null
+
+        if (bridgeUrl && bridgeSecret) {
+          try {
+            const { data: sessionRow, error: sessionErr } = await supabaseAdmin
+              .from('crm_wa_sessions')
+              .select('status, wa_phone')
+              .eq('kode_outlet', kodeOutlet)
+              .maybeSingle()
+
+            if (sessionRow?.status === 'CONNECTED') {
+              let targetChatId = ''
+              let targetRemoteJid = ''
+              let recipientLabel = normalizedWa || ''
+
+              if (preferredChatId) {
+                const { data: chatRow } = await supabaseAdmin
+                  .from('crm_wa_chats')
+                  .select('id, remote_jid, phone_number')
+                  .eq('id', preferredChatId)
+                  .eq('kode_outlet', kodeOutlet)
+                  .maybeSingle()
+                if (chatRow?.remote_jid) {
+                  targetChatId = chatRow.id
+                  targetRemoteJid = chatRow.remote_jid
+                  if (!recipientLabel) {
+                    recipientLabel = chatRow.phone_number || chatRow.remote_jid
+                  }
+                }
+              }
+
+              if (!targetRemoteJid && normalizedWa) {
+                const { data: chatRow } = await supabaseAdmin
+                  .from('crm_wa_chats')
+                  .select('id, remote_jid, phone_number')
+                  .eq('kode_outlet', kodeOutlet)
+                  .eq('phone_number', normalizedWa)
+                  .order('last_message_at', { ascending: false })
+                  .limit(1)
+                  .maybeSingle()
+                if (chatRow?.remote_jid) {
+                  targetChatId = chatRow.id
+                  targetRemoteJid = chatRow.remote_jid
+                } else {
+                  targetRemoteJid = normalizedWa
+                }
+              }
+
+              if (targetRemoteJid) {
+                const bridgeRes = await fetch(`${bridgeUrl}/api/messages/send-text`, {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'X-Bridge-Secret': bridgeSecret,
+                  },
+                  body: JSON.stringify({
+                    kode_outlet: kodeOutlet,
+                    chat_id: targetChatId,
+                    remote_jid: targetRemoteJid,
+                    text: waMessageOutlet,
+                    sent_by_user_id: callerUid,
+                    sent_by_name: callerName,
+                    sent_by_role: Number(userProfile.user_role),
+                  }),
+                  signal: AbortSignal.timeout(15000),
+                })
+
+                const bridgeData = await bridgeRes.json().catch(() => ({}))
+                if (bridgeRes.ok) {
+                  const finalRecipient = recipientLabel || targetRemoteJid
+                  await logDispatch({
+                    channel: 'WHATSAPP',
+                    recipient: finalRecipient,
+                    status: 'SENT',
+                    provider: 'OUTLET_WA_BRIDGE',
+                    providerResponse: bridgeData,
+                    sentAt: new Date().toISOString(),
+                  })
+                  results.WHATSAPP = {
+                    status: 'SENT',
+                    recipient: finalRecipient,
+                    error: null,
+                    provider: 'OUTLET_WA_BRIDGE',
+                  }
+                  continue
+                }
+
+                bridgeFallbackReason =
+                  typeof bridgeData?.error === 'string' && bridgeData.error.trim()
+                    ? bridgeData.error.trim()
+                    : `WhatsApp Outlet bridge mengembalikan HTTP ${bridgeRes.status}.`
+              } else {
+                bridgeFallbackReason = 'Target chat WhatsApp outlet tidak ditemukan.'
+              }
+            } else if (sessionErr) {
+              bridgeFallbackReason = `Gagal membaca sesi WhatsApp outlet: ${sessionErr.message}`
+            } else {
+              bridgeFallbackReason = sessionRow
+                ? `Sesi WhatsApp outlet berstatus ${sessionRow.status}.`
+                : 'Sesi WhatsApp outlet belum terhubung.'
+            }
+          } catch (bridgeErr) {
+            bridgeFallbackReason =
+              bridgeErr instanceof Error
+                ? bridgeErr.message
+                : 'Gagal menghubungi WhatsApp Outlet bridge.'
+          }
+        } else {
+          bridgeFallbackReason = 'WA_BRIDGE_URL / WA_BRIDGE_SECRET belum dikonfigurasi.'
+        }
+
+        // Step B: Fallback to Fonnte (Pusat)
+        if (!normalizedWa) {
+          const msg = `Pengiriman melalui WhatsApp outlet tidak tersedia (${bridgeFallbackReason}) dan nomor WhatsApp penerima untuk fallback Fonnte tidak valid.`
+          await logDispatch({
+            channel: 'WHATSAPP',
+            recipient: null,
+            status: 'SKIPPED',
+            provider: 'FONNTE',
+            errorMessage: msg,
+          })
+          results.WHATSAPP = { status: 'SKIPPED', recipient: null, error: msg, provider: 'FONNTE' }
+          continue
+        }
+
+        const fonnteToken = (Deno.env.get('FONNTE_TOKEN') || '').trim()
+        if (!fonnteToken) {
+          const msg = bridgeFallbackReason
+            ? `WhatsApp outlet gagal (${bridgeFallbackReason}) dan FONNTE_TOKEN belum dikonfigurasi pada server.`
+            : 'FONNTE_TOKEN belum dikonfigurasi pada server.'
+          await logDispatch({
+            channel: 'WHATSAPP',
+            recipient: normalizedWa,
+            status: 'FAILED',
+            provider: 'FONNTE',
+            errorMessage: msg,
+          })
+          results.WHATSAPP = {
+            status: 'FAILED',
+            recipient: normalizedWa,
+            error: msg,
+            provider: 'FONNTE',
+          }
+          continue
+        }
+
+        const waFonnteParts: string[] = [...waCommonParts]
+        if (outletContact) {
+          waFonnteParts.push(
             '',
             '_Catatan: Pesan ini dikirim secara otomatis dari sistem Pusat. Mohon *tidak membalas* ke nomor WhatsApp ini. Untuk konfirmasi atau perubahan jadwal, silakan hubungi langsung nomor cabang di bawah ini atau melalui Chat di Zen Members App:_',
             `*Kontak Cabang :* ${outletContact}`
           )
         } else {
-          waMessageParts.push(
+          waFonnteParts.push(
             '',
             '_Catatan: Pesan ini dikirim secara otomatis dari sistem Pusat. Mohon *tidak membalas* ke nomor WhatsApp ini. Untuk konfirmasi atau perubahan jadwal, silakan gunakan fitur Chat di Zen Members App._'
           )
         }
-        waMessageParts.push(
-          '',
-          'Terima kasih telah memilih Zen Family Spa & Reflexology. Kami menantikan kedatangan Anda.'
-        )
+        waFonnteParts.push('', waClosing)
 
-        const waMessage = waMessageParts.join('\n')
+        const waMessage = waFonnteParts.join('\n')
         const { target, countryCode } = toFonnteTarget(normalizedWa)
         const formParams: Record<string, string> = {
           target,
@@ -655,6 +1078,10 @@ Deno.serve(async (req: Request) => {
           })
 
           const fonnteData = await fonnteRes.json().catch(() => ({}))
+          const combinedResponse = bridgeFallbackReason
+            ? { fonnte: fonnteData, bridge_fallback_reason: bridgeFallbackReason }
+            : fonnteData
+
           if (!fonnteRes.ok || fonnteData?.status === false) {
             const reason =
               typeof fonnteData?.reason === 'string' && fonnteData.reason.trim()
@@ -666,19 +1093,29 @@ Deno.serve(async (req: Request) => {
               status: 'FAILED',
               provider: 'FONNTE',
               errorMessage: reason,
-              providerResponse: fonnteData,
+              providerResponse: combinedResponse,
             })
-            results.WHATSAPP = { status: 'FAILED', recipient: normalizedWa, error: reason }
+            results.WHATSAPP = {
+              status: 'FAILED',
+              recipient: normalizedWa,
+              error: reason,
+              provider: 'FONNTE',
+            }
           } else {
             await logDispatch({
               channel: 'WHATSAPP',
               recipient: normalizedWa,
               status: 'SENT',
               provider: 'FONNTE',
-              providerResponse: fonnteData,
+              providerResponse: combinedResponse,
               sentAt: new Date().toISOString(),
             })
-            results.WHATSAPP = { status: 'SENT', recipient: normalizedWa, error: null }
+            results.WHATSAPP = {
+              status: 'SENT',
+              recipient: normalizedWa,
+              error: null,
+              provider: 'FONNTE',
+            }
           }
         } catch (waErr) {
           const reason =
@@ -689,8 +1126,16 @@ Deno.serve(async (req: Request) => {
             status: 'FAILED',
             provider: 'FONNTE',
             errorMessage: reason,
+            providerResponse: bridgeFallbackReason
+              ? { bridge_fallback_reason: bridgeFallbackReason }
+              : null,
           })
-          results.WHATSAPP = { status: 'FAILED', recipient: normalizedWa, error: reason }
+          results.WHATSAPP = {
+            status: 'FAILED',
+            recipient: normalizedWa,
+            error: reason,
+            provider: 'FONNTE',
+          }
         }
       }
 
