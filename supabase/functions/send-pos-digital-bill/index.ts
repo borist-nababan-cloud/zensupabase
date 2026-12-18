@@ -6,8 +6,8 @@ const corsHeaders = {
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
 }
 
-const DEFAULT_LOGO_URL = 'https://members.zenfamilyspa.id/pwa-512x512.png'
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const FALLBACK_SYSTEM_UUID = '00000000-0000-0000-0000-000000000000'
 
 const MONTH_NAMES_ID = [
   'Jan',
@@ -75,14 +75,16 @@ function normalizeValidPosWhatsapp(raw: unknown): string | null {
   return null
 }
 
-function toFonnteTarget(normalizedWa: string): { target: string; countryCode: string } {
-  if (normalizedWa.startsWith('0')) {
-    return { target: '62' + normalizedWa.slice(1), countryCode: '62' }
+function getOutletTzLabel(city?: string | null, province?: string | null): 'WITA' | 'WIB' {
+  const combined = `${city || ''} ${province || ''}`.toLowerCase()
+  if (
+    /bali|denpasar|badung|gianyar|tabanan|buleleng|klungkung|karangasem|bangli|jembrana|makassar|sulawesi|manado|balikpapan|samarinda|kalimantan timur|kalimantan selatan|banjarmasin|lombok|mataram|nusa tenggara|kupang/.test(
+      combined
+    )
+  ) {
+    return 'WITA'
   }
-  if (normalizedWa.startsWith('+')) {
-    return { target: normalizedWa.slice(1), countryCode: '0' }
-  }
-  return { target: normalizedWa, countryCode: '62' }
+  return 'WIB'
 }
 
 function formatRupiah(value: unknown): string {
@@ -181,8 +183,8 @@ Deno.serve(async (req: Request) => {
     const supabaseUrl = (Deno.env.get('SUPABASE_URL') || '').trim()
     const anonKey = (Deno.env.get('SUPABASE_ANON_KEY') || '').trim()
     const serviceRoleKey = (Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '').trim()
-    const fonnteToken = (Deno.env.get('FONNTE_TOKEN') || '').trim()
-    const billImageUrl = (Deno.env.get('DIGITAL_BILL_IMAGE_URL') || DEFAULT_LOGO_URL).trim()
+    const bridgeUrl = (Deno.env.get('WA_BRIDGE_URL') || '').trim().replace(/\/+$/, '')
+    const bridgeSecret = (Deno.env.get('WA_BRIDGE_SECRET') || '').trim()
 
     if (!supabaseUrl || !serviceRoleKey) {
       return jsonResponse({ error: 'Server Supabase configuration is incomplete.' }, 500)
@@ -211,7 +213,7 @@ Deno.serve(async (req: Request) => {
     // 1. Validate outlet against master_outlet
     const { data: outletRow, error: outletErr } = await supabaseAdmin
       .from('master_outlet')
-      .select('kode_outlet, name_outlet')
+      .select('kode_outlet, name_outlet, city, province')
       .eq('kode_outlet', kodeOutlet)
       .maybeSingle()
 
@@ -224,6 +226,7 @@ Deno.serve(async (req: Request) => {
         ? body.outlet_name.trim()
         : outletRow.name_outlet || ''
     const outletName = sanitizeOutletName(rawOutletName, kodeOutlet)
+    const tzLabel = getOutletTzLabel(outletRow.city, outletRow.province)
 
     // 2. Complete related web_bookings unconditionally when booking_ids are passed
     const bookingIdSet = new Set<string>()
@@ -320,7 +323,7 @@ Deno.serve(async (req: Request) => {
           member_id: resolvedMember.id,
           booking_id: primaryBookingId,
           status: 'SKIPPED',
-          provider: 'FONNTE',
+          provider: 'OUTLET_WA_BRIDGE',
           error_message: 'Member disabled send_bill_wa preference.',
         })
 
@@ -360,7 +363,7 @@ Deno.serve(async (req: Request) => {
       })
     }
 
-    if (!fonnteToken) {
+    if (!bridgeUrl || !bridgeSecret) {
       await supabaseAdmin.from('web_digital_bill_logs').insert({
         id_payment: idPayment,
         kode_outlet: kodeOutlet,
@@ -369,10 +372,55 @@ Deno.serve(async (req: Request) => {
         member_id: resolvedMember?.id ?? null,
         booking_id: primaryBookingId,
         status: 'FAILED',
-        provider: 'FONNTE',
-        error_message: 'Server FONNTE_TOKEN secret is not configured.',
+        provider: 'OUTLET_WA_BRIDGE',
+        error_message: 'Server WA_BRIDGE_URL / WA_BRIDGE_SECRET secret is not configured.',
       })
-      return jsonResponse({ error: 'Server Fonnte configuration is incomplete.' }, 500)
+      return jsonResponse(
+        {
+          success: false,
+          wa_sent: false,
+          provider: 'OUTLET_WA_BRIDGE',
+          error: 'Server WA Bridge configuration is incomplete.',
+          bookings_completed: bookingResults,
+        },
+        500
+      )
+    }
+
+    // 4b. Verify Outlet WhatsApp Bridge session is CONNECTED
+    const { data: sessionRow, error: sessionErr } = await supabaseAdmin
+      .from('crm_wa_sessions')
+      .select('status, wa_phone, connected_by')
+      .eq('kode_outlet', kodeOutlet)
+      .maybeSingle()
+
+    if (sessionErr || !sessionRow || sessionRow.status !== 'CONNECTED') {
+      const skipReason = sessionErr
+        ? `Gagal membaca sesi WhatsApp outlet: ${sessionErr.message}`
+        : sessionRow
+          ? `Sesi WhatsApp outlet ${kodeOutlet} berstatus ${sessionRow.status}.`
+          : `Sesi WhatsApp outlet ${kodeOutlet} belum terhubung.`
+
+      await supabaseAdmin.from('web_digital_bill_logs').insert({
+        id_payment: idPayment,
+        kode_outlet: kodeOutlet,
+        channel: 'WHATSAPP',
+        recipient: normalizedWa,
+        member_id: resolvedMember?.id ?? null,
+        booking_id: primaryBookingId,
+        status: 'SKIPPED',
+        provider: 'OUTLET_WA_BRIDGE',
+        error_message: skipReason,
+      })
+
+      return jsonResponse({
+        success: true,
+        wa_sent: false,
+        reason: 'outlet_wa_not_connected',
+        provider: 'OUTLET_WA_BRIDGE',
+        error: skipReason,
+        bookings_completed: bookingResults,
+      })
     }
 
     // 5. Build WhatsApp Digital Bill text (Strictly NO kode_outlet and NO raw id_payment!)
@@ -440,7 +488,7 @@ Deno.serve(async (req: Request) => {
       '*Digital Bill*',
       '',
       `Outlet : ${outletName}`,
-      `Tanggal : ${billDateStr}, ${billTimeStr} WIB`,
+      `Tanggal : ${billDateStr}, ${billTimeStr} ${tzLabel}`,
     ]
     if (customerName) {
       messageParts.push(`Tamu : ${customerName}`)
@@ -474,31 +522,50 @@ Deno.serve(async (req: Request) => {
 
     const billMessage = messageParts.join('\n')
 
-    // 6. Send via Fonnte API (All Feature Super: caption + logo image url)
-    const { target, countryCode } = toFonnteTarget(normalizedWa)
-    const formParams: Record<string, string> = {
-      target,
-      message: billMessage,
-      countryCode,
-    }
-    if (billImageUrl) {
-      formParams.url = billImageUrl
-    }
-    const formBody = new URLSearchParams(formParams)
+    // 6. Send clean text Digital Bill via Outlet WhatsApp Bridge (zen-wa-bridge, no media, no Fonnte fallback)
+    let targetChatId = ''
+    let targetRemoteJid = normalizedWa
+    const { data: chatRow } = await supabaseAdmin
+      .from('crm_wa_chats')
+      .select('id, remote_jid, phone_number')
+      .eq('kode_outlet', kodeOutlet)
+      .eq('phone_number', normalizedWa)
+      .order('last_message_at', { ascending: false })
+      .limit(1)
+      .maybeSingle()
 
-    let fonnteRes: Response
+    if (chatRow?.remote_jid) {
+      targetChatId = chatRow.id
+      targetRemoteJid = chatRow.remote_jid
+    }
+
+    const sentByUserId =
+      typeof sessionRow.connected_by === 'string' && UUID_RE.test(sessionRow.connected_by.trim())
+        ? sessionRow.connected_by.trim()
+        : FALLBACK_SYSTEM_UUID
+
+    let bridgeRes: Response
     try {
-      fonnteRes = await fetch('https://api.fonnte.com/send', {
+      bridgeRes = await fetch(`${bridgeUrl}/api/messages/send-text`, {
         method: 'POST',
         headers: {
-          Authorization: fonnteToken,
-          'Content-Type': 'application/x-www-form-urlencoded',
+          'Content-Type': 'application/json',
+          'X-Bridge-Secret': bridgeSecret,
         },
-        body: formBody.toString(),
+        body: JSON.stringify({
+          kode_outlet: kodeOutlet,
+          chat_id: targetChatId,
+          remote_jid: targetRemoteJid,
+          text: billMessage,
+          sent_by_user_id: sentByUserId,
+          sent_by_name: 'POS Digital Bill',
+          sent_by_role: 0,
+        }),
+        signal: AbortSignal.timeout(15000),
       })
     } catch (fetchErr) {
       const reason =
-        fetchErr instanceof Error ? fetchErr.message : 'Network error calling Fonnte API.'
+        fetchErr instanceof Error ? fetchErr.message : 'Network error calling Outlet WhatsApp Bridge.'
       await supabaseAdmin.from('web_digital_bill_logs').insert({
         id_payment: idPayment,
         kode_outlet: kodeOutlet,
@@ -507,17 +574,18 @@ Deno.serve(async (req: Request) => {
         member_id: resolvedMember?.id ?? null,
         booking_id: primaryBookingId,
         status: 'FAILED',
-        provider: 'FONNTE',
+        provider: 'OUTLET_WA_BRIDGE',
         error_message: reason,
       })
       console.error(
-        '[send-pos-digital-bill] Fonnte network failure:',
+        '[send-pos-digital-bill] Outlet WA Bridge network failure:',
         JSON.stringify({ kode_outlet: kodeOutlet, reason })
       )
       return jsonResponse(
         {
           success: false,
           wa_sent: false,
+          provider: 'OUTLET_WA_BRIDGE',
           error: reason,
           bookings_completed: bookingResults,
         },
@@ -525,12 +593,12 @@ Deno.serve(async (req: Request) => {
       )
     }
 
-    const fonnteData = await fonnteRes.json().catch(() => ({}))
-    if (!fonnteRes.ok || fonnteData?.status === false) {
+    const bridgeData = await bridgeRes.json().catch(() => ({}))
+    if (!bridgeRes.ok || typeof bridgeData?.error === 'string') {
       const reason =
-        typeof fonnteData?.reason === 'string' && fonnteData.reason.trim()
-          ? fonnteData.reason.trim()
-          : 'Failed to send Digital Bill via Fonnte.'
+        typeof bridgeData?.error === 'string' && bridgeData.error.trim()
+          ? bridgeData.error.trim()
+          : `Outlet WhatsApp Bridge returned HTTP ${bridgeRes.status}.`
 
       await supabaseAdmin.from('web_digital_bill_logs').insert({
         id_payment: idPayment,
@@ -540,16 +608,15 @@ Deno.serve(async (req: Request) => {
         member_id: resolvedMember?.id ?? null,
         booking_id: primaryBookingId,
         status: 'FAILED',
-        provider: 'FONNTE',
-        provider_response: fonnteData,
+        provider: 'OUTLET_WA_BRIDGE',
+        provider_response: bridgeData,
         error_message: reason,
       })
 
       console.error(
-        '[send-pos-digital-bill] Fonnte API rejected:',
+        '[send-pos-digital-bill] Outlet WA Bridge rejected:',
         JSON.stringify({
-          http_status: fonnteRes.status,
-          fonnte_status: fonnteData?.status ?? null,
+          http_status: bridgeRes.status,
           reason,
           kode_outlet: kodeOutlet,
         })
@@ -558,6 +625,7 @@ Deno.serve(async (req: Request) => {
         {
           success: false,
           wa_sent: false,
+          provider: 'OUTLET_WA_BRIDGE',
           error: reason,
           bookings_completed: bookingResults,
         },
@@ -573,13 +641,14 @@ Deno.serve(async (req: Request) => {
       member_id: resolvedMember?.id ?? null,
       booking_id: primaryBookingId,
       status: 'SENT',
-      provider: 'FONNTE',
-      provider_response: fonnteData,
+      provider: 'OUTLET_WA_BRIDGE',
+      provider_response: bridgeData,
     })
 
     return jsonResponse({
       success: true,
       wa_sent: true,
+      provider: 'OUTLET_WA_BRIDGE',
       recipient: normalizedWa,
       member_matched: Boolean(resolvedMember),
       bookings_completed: bookingResults,

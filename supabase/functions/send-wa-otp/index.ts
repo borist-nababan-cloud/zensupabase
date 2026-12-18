@@ -24,12 +24,7 @@ function normalizePhoneWa(raw: string): string {
   return digits
 }
 
-function toFonnteTarget(normalized08: string): string {
-  if (normalized08.startsWith('0')) {
-    return '62' + normalized08.slice(1)
-  }
-  return normalized08
-}
+// Keep only digit normalization; outbound dispatch uses Outlet WhatsApp Bridge (zen-wa-bridge).
 
 async function sha256Hex(input: string): Promise<string> {
   const data = new TextEncoder().encode(input)
@@ -48,11 +43,13 @@ Deno.serve(async (req: Request) => {
   }
 
   try {
-    const supabaseUrl = Deno.env.get('SUPABASE_URL')
-    const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')
-    const fonnteToken = (Deno.env.get('FONNTE_TOKEN') || '').trim()
+    const supabaseUrl = (Deno.env.get('SUPABASE_URL') || '').trim()
+    const serviceRoleKey = (Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '').trim()
+    const bridgeUrl = (Deno.env.get('WA_BRIDGE_URL') || '').trim().replace(/\/+$/, '')
+    const bridgeSecret = (Deno.env.get('WA_BRIDGE_SECRET') || '').trim()
+    const defaultOtpOutlet = (Deno.env.get('WA_OTP_DEFAULT_OUTLET') || '').trim()
 
-    if (!supabaseUrl || !serviceRoleKey || !fonnteToken) {
+    if (!supabaseUrl || !serviceRoleKey || !bridgeUrl || !bridgeSecret) {
       return jsonResponse({ error: 'Server WhatsApp OTP configuration is incomplete.' }, 500)
     }
 
@@ -86,7 +83,7 @@ Deno.serve(async (req: Request) => {
     // 1. Fetch member profile
     const { data: member, error: memberErr } = await supabaseAdmin
       .from('web_members')
-      .select('id, full_name, phone_otentication')
+      .select('id, full_name, phone_otentication, preferred_outlet')
       .eq('auth_user_id', authUserId)
       .single()
 
@@ -164,18 +161,12 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: 'Failed to create OTP request.' }, 500)
     }
 
-    // 5. Dispatch WhatsApp message via Fonnte API
-    const fonnteMessage =
+    // 5. Dispatch WhatsApp message via Outlet WhatsApp Bridge (zen-wa-bridge)
+    const otpMessage =
       `*Zen Family Spa & Reflexology*\n\n` +
       `Kode verifikasi (OTP) Anda: *${otpCode}*\n` +
       `Berlaku selama 5 menit.\n\n` +
       `Nomor ini akan menjadi ID Member Anda dan tujuan pengiriman struk digital transaksi. Jangan bagikan kode ini kepada siapa pun.`
-
-    const formBody = new URLSearchParams({
-      target: toFonnteTarget(normalizedPhone),
-      message: fonnteMessage,
-      countryCode: '62',
-    })
 
     const rollbackOtpRow = async () => {
       if (insertedOtp?.id) {
@@ -186,59 +177,144 @@ Deno.serve(async (req: Request) => {
       }
     }
 
-    let fonnteRes: Response
-    try {
-      fonnteRes = await fetch('https://api.fonnte.com/send', {
-        method: 'POST',
-        headers: {
-          Authorization: fonnteToken,
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: formBody.toString(),
-      })
-    } catch (fetchErr) {
-      const reason =
-        fetchErr instanceof Error ? fetchErr.message : 'Network error calling Fonnte API.'
+    const { data: connectedSessions, error: sessionsErr } = await supabaseAdmin
+      .from('crm_wa_sessions')
+      .select('kode_outlet, wa_phone, connected_by, last_heartbeat_at, updated_at')
+      .eq('status', 'CONNECTED')
+      .order('last_heartbeat_at', { ascending: false, nullsFirst: false })
+      .order('kode_outlet', { ascending: true })
+
+    if (sessionsErr || !connectedSessions || connectedSessions.length === 0) {
       await rollbackOtpRow()
       console.error(
-        '[send-wa-otp] Fonnte send failed:',
+        '[send-wa-otp] No connected WA bridge session available:',
         JSON.stringify({
-          http_status: null,
-          fonnte_status: false,
-          reason,
           member_id: member.id,
+          error: sessionsErr?.message || 'zero_connected_sessions',
         })
       )
       return jsonResponse(
-        { error: reason || 'Failed to send WhatsApp OTP via Fonnte.' },
-        502
+        {
+          error:
+            'WhatsApp verification service is temporarily unavailable (no connected outlet session). Please try again shortly.',
+        },
+        503
       )
     }
 
-    const fonnteData = await fonnteRes.json().catch(() => ({}))
-    if (!fonnteRes.ok || fonnteData?.status === false) {
-      const reason =
-        typeof fonnteData?.reason === 'string' && fonnteData.reason.trim()
-          ? fonnteData.reason.trim()
-          : 'Failed to send WhatsApp OTP via Fonnte.'
-      await rollbackOtpRow()
+    const sessionByOutlet = new Map<string, (typeof connectedSessions)[number]>()
+    for (const s of connectedSessions) {
+      const code = typeof s.kode_outlet === 'string' ? s.kode_outlet.trim() : ''
+      if (code && !sessionByOutlet.has(code)) {
+        sessionByOutlet.set(code, s)
+      }
+    }
+
+    const candidates: Array<(typeof connectedSessions)[number]> = []
+    const addedOutlets = new Set<string>()
+    const addCandidateByCode = (rawCode: unknown) => {
+      const code = typeof rawCode === 'string' ? rawCode.trim() : ''
+      if (!code || addedOutlets.has(code)) return
+      const found = sessionByOutlet.get(code)
+      if (found) {
+        candidates.push(found)
+        addedOutlets.add(code)
+      }
+    }
+
+    addCandidateByCode(member.preferred_outlet)
+    addCandidateByCode(defaultOtpOutlet)
+    addCandidateByCode('111')
+    for (const s of connectedSessions) {
+      addCandidateByCode(s.kode_outlet)
+    }
+
+    const maxAttempts = Math.min(candidates.length, 3)
+    let lastError = 'Failed to send WhatsApp OTP via Outlet WhatsApp Bridge.'
+
+    for (let idx = 0; idx < maxAttempts; idx++) {
+      const sess = candidates[idx]
+      const outletCode = sess.kode_outlet.trim()
+
+      let targetChatId = ''
+      let targetRemoteJid = normalizedPhone
+      const { data: chatRow } = await supabaseAdmin
+        .from('crm_wa_chats')
+        .select('id, remote_jid, phone_number')
+        .eq('kode_outlet', outletCode)
+        .eq('phone_number', normalizedPhone)
+        .order('last_message_at', { ascending: false })
+        .limit(1)
+        .maybeSingle()
+
+      if (chatRow?.remote_jid) {
+        targetChatId = chatRow.id
+        targetRemoteJid = chatRow.remote_jid
+      }
+
+      let bridgeRes: Response
+      try {
+        bridgeRes = await fetch(`${bridgeUrl}/api/messages/send-text`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Bridge-Secret': bridgeSecret,
+          },
+          body: JSON.stringify({
+            kode_outlet: outletCode,
+            chat_id: targetChatId,
+            remote_jid: targetRemoteJid,
+            text: otpMessage,
+            sent_by_user_id: authUserId,
+            sent_by_name: 'Sistem OTP Zen',
+            sent_by_role: 0,
+          }),
+          signal: AbortSignal.timeout(15000),
+        })
+      } catch (fetchErr) {
+        lastError =
+          fetchErr instanceof Error ? fetchErr.message : 'Network error calling Outlet WhatsApp Bridge.'
+        console.error(
+          '[send-wa-otp] WA Bridge network failure:',
+          JSON.stringify({
+            attempt: idx + 1,
+            kode_outlet: outletCode,
+            reason: lastError,
+            member_id: member.id,
+          })
+        )
+        continue
+      }
+
+      const bridgeData = await bridgeRes.json().catch(() => ({}))
+      if (bridgeRes.ok && typeof bridgeData?.error !== 'string') {
+        return jsonResponse({
+          success: true,
+          phone_wa: normalizedPhone,
+          expires_in_seconds: 300,
+          provider: 'OUTLET_WA_BRIDGE',
+          sender_outlet: outletCode,
+        })
+      }
+
+      lastError =
+        typeof bridgeData?.error === 'string' && bridgeData.error.trim()
+          ? bridgeData.error.trim()
+          : `Outlet WhatsApp Bridge returned HTTP ${bridgeRes.status}.`
       console.error(
-        '[send-wa-otp] Fonnte send failed:',
+        '[send-wa-otp] WA Bridge send failed:',
         JSON.stringify({
-          http_status: fonnteRes.status,
-          fonnte_status: fonnteData?.status ?? null,
-          reason,
+          attempt: idx + 1,
+          kode_outlet: outletCode,
+          http_status: bridgeRes.status,
+          reason: lastError,
           member_id: member.id,
         })
       )
-      return jsonResponse({ error: reason }, 502)
     }
 
-    return jsonResponse({
-      success: true,
-      phone_wa: normalizedPhone,
-      expires_in_seconds: 300,
-    })
+    await rollbackOtpRow()
+    return jsonResponse({ error: lastError }, 502)
   } catch (err) {
     return jsonResponse(
       { error: err instanceof Error ? err.message : 'Unexpected server error.' },

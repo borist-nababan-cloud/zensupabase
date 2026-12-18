@@ -418,10 +418,14 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: 'booking_id wajib berupa UUID yang valid.' }, 400)
     }
 
-    const notificationType: 'CONFIRMATION' | 'REMINDER' =
-      String(body.notification_type || 'CONFIRMATION').trim().toUpperCase() === 'REMINDER'
+    const rawNotificationType = String(body.notification_type || 'CONFIRMATION').trim().toUpperCase()
+    const notificationType: 'CONFIRMATION' | 'REMINDER' | 'CANCELLATION' =
+      rawNotificationType === 'REMINDER'
         ? 'REMINDER'
-        : 'CONFIRMATION'
+        : rawNotificationType === 'CANCELLATION'
+          ? 'CANCELLATION'
+          : 'CONFIRMATION'
+    const cancellationPreset = String(body.cancellation_preset || 'GENERAL').trim().toUpperCase()
     const customMessage = typeof body.custom_message === 'string' ? body.custom_message.trim() : ''
     const reminderPreset = String(body.reminder_preset || 'ONE_HOUR').trim().toUpperCase()
     const forceResend = Boolean(body.force_resend)
@@ -536,7 +540,7 @@ Deno.serve(async (req: Request) => {
       recipient: string | null
       status: 'SENT' | 'FAILED' | 'SKIPPED'
       provider: NotificationProvider
-      notificationType?: 'CONFIRMATION' | 'REMINDER'
+      notificationType?: 'CONFIRMATION' | 'REMINDER' | 'CANCELLATION'
       errorMessage?: string | null
       providerResponse?: unknown
       sentAt?: string | null
@@ -792,6 +796,282 @@ Deno.serve(async (req: Request) => {
           providerResponse: { preset: reminderPreset },
         })
         return jsonResponse({ error: reason }, 502)
+      }
+    }
+
+    // 5C. Dedicated CANCELLATION dispatch (Outlet WA Bridge ONLY, Primary Contact ONLY, No Fonnte fallback)
+    if (notificationType === 'CANCELLATION') {
+      if (String(booking.status || '').trim().toUpperCase() !== 'CANCELLED') {
+        return jsonResponse(
+          { error: 'Notifikasi pembatalan WhatsApp hanya dapat dikirim untuk booking berstatus Dibatalkan.' },
+          400
+        )
+      }
+
+      if (customMessage.length > 2000) {
+        return jsonResponse(
+          { error: 'Pesan pembatalan maksimal 2000 karakter.' },
+          400
+        )
+      }
+
+      const normalizedWa = normalizeValidPosWhatsapp(
+        booking.contact_phone_wa || member?.phone_wa
+      )
+      if (!normalizedWa) {
+        const msg = 'Nomor WhatsApp pemesan utama tidak tersedia atau tidak valid.'
+        await logDispatch({
+          channel: 'WHATSAPP',
+          recipient: null,
+          status: 'SKIPPED',
+          provider: 'OUTLET_WA_BRIDGE',
+          notificationType: 'CANCELLATION',
+          errorMessage: msg,
+          providerResponse: { preset: cancellationPreset },
+        })
+        return jsonResponse({
+          success: true,
+          booking_id: booking.id,
+          booking_number: booking.booking_number,
+          notification_type: 'CANCELLATION',
+          whatsapp: {
+            status: 'SKIPPED',
+            recipient: null,
+            error: msg,
+            provider: 'OUTLET_WA_BRIDGE',
+          },
+          email: null,
+        })
+      }
+
+      const bridgeUrl = (Deno.env.get('WA_BRIDGE_URL') || '').trim().replace(/\/+$/, '')
+      const bridgeSecret = (Deno.env.get('WA_BRIDGE_SECRET') || '').trim()
+      if (!bridgeUrl || !bridgeSecret) {
+        const msg =
+          'WhatsApp Outlet belum terhubung. Silakan hubungkan (Scan QR) di menu CRM > WhatsApp Outlet terlebih dahulu.'
+        await logDispatch({
+          channel: 'WHATSAPP',
+          recipient: normalizedWa,
+          status: 'SKIPPED',
+          provider: 'OUTLET_WA_BRIDGE',
+          notificationType: 'CANCELLATION',
+          errorMessage: msg,
+          providerResponse: { preset: cancellationPreset },
+        })
+        return jsonResponse({
+          success: true,
+          booking_id: booking.id,
+          booking_number: booking.booking_number,
+          notification_type: 'CANCELLATION',
+          whatsapp: {
+            status: 'SKIPPED',
+            recipient: normalizedWa,
+            error: msg,
+            provider: 'OUTLET_WA_BRIDGE',
+          },
+          email: null,
+        })
+      }
+
+      const { data: sessionRow, error: sessionErr } = await supabaseAdmin
+        .from('crm_wa_sessions')
+        .select('status, wa_phone')
+        .eq('kode_outlet', kodeOutlet)
+        .maybeSingle()
+
+      if (sessionErr || sessionRow?.status !== 'CONNECTED') {
+        const msg =
+          'WhatsApp Outlet belum terhubung. Silakan hubungkan (Scan QR) di menu CRM > WhatsApp Outlet terlebih dahulu.'
+        await logDispatch({
+          channel: 'WHATSAPP',
+          recipient: normalizedWa,
+          status: 'SKIPPED',
+          provider: 'OUTLET_WA_BRIDGE',
+          notificationType: 'CANCELLATION',
+          errorMessage: msg,
+          providerResponse: {
+            preset: cancellationPreset,
+            session_status: sessionRow?.status ?? null,
+          },
+        })
+        return jsonResponse({
+          success: true,
+          booking_id: booking.id,
+          booking_number: booking.booking_number,
+          notification_type: 'CANCELLATION',
+          whatsapp: {
+            status: 'SKIPPED',
+            recipient: normalizedWa,
+            error: msg,
+            provider: 'OUTLET_WA_BRIDGE',
+          },
+          email: null,
+        })
+      }
+
+      let cancellationText = customMessage
+      if (!cancellationText) {
+        if (cancellationPreset === 'NO_CONFIRMATION_LATE') {
+          cancellationText = [
+            '*ZEN FAMILY SPA & REFLEXOLOGY*',
+            '*Pemberitahuan Pembatalan Reservasi*',
+            '',
+            `Halo *${memberName}*,`,
+            '',
+            `*No. Booking :* ${booking.booking_number}`,
+            `*Cabang :* ${cleanOutletName}`,
+            `*Jadwal :* ${dateLabel}, pukul ${timeLabel} ${tzLabel}`,
+            '',
+            'Dikarenakan tidak ada konfirmasi dan sudah melewati batas toleransi keterlambatan, untuk reservasinya kami cancel ya Kak🙏',
+            '',
+            'Apabila Anda ingin membuat jadwal reservasi baru, silakan balas pesan ini. Terima kasih.',
+          ].join('\n')
+        } else if (cancellationPreset === 'GUEST_REQUEST') {
+          cancellationText = [
+            '*ZEN FAMILY SPA & REFLEXOLOGY*',
+            '*Konfirmasi Pembatalan Reservasi*',
+            '',
+            `Halo *${memberName}*, sesuai permintaan Anda, reservasi berikut di *${cleanOutletName}* telah kami batalkan:`,
+            '',
+            `*No. Booking :* ${booking.booking_number}`,
+            `*Jadwal :* ${dateLabel}, pukul ${timeLabel} ${tzLabel}`,
+            `*Jumlah Tamu :* ${guestCount} Orang`,
+            '',
+            'Kami nantikan kunjungan Anda di kesempatan berikutnya. Silakan balas pesan ini kapan saja untuk menjadwalkan ulang. Terima kasih.',
+          ].join('\n')
+        } else {
+          cancellationText = [
+            '*ZEN FAMILY SPA & REFLEXOLOGY*',
+            '*Pemberitahuan Pembatalan Reservasi*',
+            '',
+            `Halo *${memberName}*, kami menginformasikan bahwa reservasi Anda di *${cleanOutletName}* telah dibatalkan:`,
+            '',
+            `*No. Booking :* ${booking.booking_number}`,
+            `*Jadwal :* ${dateLabel}, pukul ${timeLabel} ${tzLabel}`,
+            `*Jumlah Tamu :* ${guestCount} Orang`,
+            '',
+            'Apabila Anda ingin menjadwalkan ulang reservasi di waktu lain, silakan balas langsung pesan WhatsApp ini. Terima kasih.',
+          ].join('\n')
+        }
+      }
+
+      const { data: chatRow } = await supabaseAdmin
+        .from('crm_wa_chats')
+        .select('id, remote_jid')
+        .eq('kode_outlet', kodeOutlet)
+        .eq('phone_number', normalizedWa)
+        .order('last_message_at', { ascending: false })
+        .limit(1)
+        .maybeSingle()
+
+      const targetChatId = chatRow?.id ? String(chatRow.id) : ''
+      const targetRemoteJid = chatRow?.remote_jid ? String(chatRow.remote_jid) : normalizedWa
+
+      try {
+        const bridgeRes = await fetch(`${bridgeUrl}/api/messages/send-text`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Bridge-Secret': bridgeSecret,
+          },
+          body: JSON.stringify({
+            kode_outlet: kodeOutlet,
+            chat_id: targetChatId,
+            remote_jid: targetRemoteJid,
+            text: cancellationText,
+            sent_by_user_id: callerUid,
+            sent_by_name: callerName,
+            sent_by_role: Number(userProfile.user_role),
+          }),
+          signal: AbortSignal.timeout(15000),
+        })
+
+        const bridgeData = await bridgeRes.json().catch(() => ({}))
+        if (!bridgeRes.ok) {
+          const reason =
+            typeof bridgeData?.error === 'string' && bridgeData.error.trim()
+              ? bridgeData.error.trim()
+              : `WhatsApp Outlet bridge mengembalikan HTTP ${bridgeRes.status}.`
+          await logDispatch({
+            channel: 'WHATSAPP',
+            recipient: normalizedWa,
+            status: 'FAILED',
+            provider: 'OUTLET_WA_BRIDGE',
+            notificationType: 'CANCELLATION',
+            errorMessage: reason,
+            providerResponse: {
+              preset: cancellationPreset,
+              bridge: bridgeData,
+            },
+          })
+          return jsonResponse({
+            success: true,
+            booking_id: booking.id,
+            booking_number: booking.booking_number,
+            notification_type: 'CANCELLATION',
+            whatsapp: {
+              status: 'FAILED',
+              recipient: normalizedWa,
+              error: reason,
+              provider: 'OUTLET_WA_BRIDGE',
+            },
+            email: null,
+          })
+        }
+
+        await logDispatch({
+          channel: 'WHATSAPP',
+          recipient: normalizedWa,
+          status: 'SENT',
+          provider: 'OUTLET_WA_BRIDGE',
+          notificationType: 'CANCELLATION',
+          providerResponse: {
+            preset: cancellationPreset,
+            bridge: bridgeData,
+          },
+          sentAt: new Date().toISOString(),
+        })
+
+        return jsonResponse({
+          success: true,
+          booking_id: booking.id,
+          booking_number: booking.booking_number,
+          notification_type: 'CANCELLATION',
+          whatsapp: {
+            status: 'SENT',
+            recipient: normalizedWa,
+            error: null,
+            provider: 'OUTLET_WA_BRIDGE',
+          },
+          email: null,
+        })
+      } catch (bridgeErr) {
+        const reason =
+          bridgeErr instanceof Error
+            ? bridgeErr.message
+            : 'Gagal menghubungi WhatsApp Outlet bridge.'
+        await logDispatch({
+          channel: 'WHATSAPP',
+          recipient: normalizedWa,
+          status: 'FAILED',
+          provider: 'OUTLET_WA_BRIDGE',
+          notificationType: 'CANCELLATION',
+          errorMessage: reason,
+          providerResponse: { preset: cancellationPreset },
+        })
+        return jsonResponse({
+          success: true,
+          booking_id: booking.id,
+          booking_number: booking.booking_number,
+          notification_type: 'CANCELLATION',
+          whatsapp: {
+            status: 'FAILED',
+            recipient: normalizedWa,
+            error: reason,
+            provider: 'OUTLET_WA_BRIDGE',
+          },
+          email: null,
+        })
       }
     }
 
