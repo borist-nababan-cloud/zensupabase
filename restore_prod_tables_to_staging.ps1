@@ -11,6 +11,9 @@
 param (
     [bool]$IncludeWebServices = $true,
     [bool]$IncludeGuestRatings = $true,
+    [bool]$IncludeHrdSchedule = $true,
+    [switch]$OnlyHrdSchedule,
+    [switch]$OnlyHrdPrefix,
     [string]$ReuseDumpDir = ""
 )
 
@@ -148,13 +151,56 @@ $posHrdTables = @(
     "ot_hrd_presensi_rekap"
 )
 
+$hrdScheduleTables = @(
+    "hrd_presensi_tag",
+    "hrd_master_shift",
+    "hrd_jadwal_tetap",
+    "hrd_jadwal_harian",
+    "hrd_presensi_cuti",
+    "hrd_presensi_ijin"
+)
+
+# All 17 public.hrd_* tables in exact topological order (parents before children)
+$hrdPrefixTables = @(
+    # Level 1
+    "hrd_presensi_tag",
+    "hrd_master_shift",
+    "hrd_jadwal_tetap",
+    "hrd_jadwal_harian",
+    "hrd_presensi_cuti",
+    "hrd_presensi_ijin",
+    "hrd_report_tr_category",
+    "hrd_report_tr",
+    "hrd_master_faults",
+    "hrd_kpi_master_faults",
+    "hrd_report_kpi",
+    # Level 2
+    "hrd_report_tr_variable",
+    "hrd_kpi_variable",
+    "hrd_tr_faults",
+    "hrd_kpi_faults",
+    # Level 3
+    "hrd_report_tr_detail",
+    "hrd_report_kpi_detail"
+)
+
 if ($ReuseDumpDir) {
     Write-Host "`n========================================================" -ForegroundColor Cyan
     Write-Host "[PHASE 1] Verifying reused dump files in $dumpFolder..." -ForegroundColor Cyan
     Write-Host "========================================================" -ForegroundColor Cyan
-    $requiredTables = @("master_outlet", "ot_hrd_karyawan_info") + $posHrdTables
-    if ($IncludeWebServices) { $requiredTables += @("web_services", "web_outlet_services") }
-    if ($IncludeGuestRatings) { $requiredTables += @("ot_pos_guest_rating", "web_guest_rating_submissions") }
+    $requiredTables = @("master_outlet", "ot_hrd_karyawan_info")
+    if ($OnlyHrdPrefix) {
+        $requiredTables += $hrdPrefixTables
+    } else {
+        if (-not $OnlyHrdSchedule) {
+            $requiredTables += $posHrdTables
+            if ($IncludeWebServices) { $requiredTables += @("web_services", "web_outlet_services") }
+            if ($IncludeGuestRatings) { $requiredTables += @("ot_pos_guest_rating", "web_guest_rating_submissions") }
+        }
+        if ($IncludeHrdSchedule -or $OnlyHrdSchedule) {
+            $requiredTables += $hrdScheduleTables
+        }
+    }
     foreach ($tbl in $requiredTables) {
         $f = Join-Path $dumpFolder "$tbl.sql"
         if (-not (Test-Path $f)) {
@@ -172,18 +218,32 @@ if ($ReuseDumpDir) {
     Invoke-PgDumpTable -TableName "master_outlet" -OutFile (Join-Path $dumpFolder "master_outlet.sql") -InsertsOnConflictDoNothing
     Invoke-PgDumpTable -TableName "ot_hrd_karyawan_info" -OutFile (Join-Path $dumpFolder "ot_hrd_karyawan_info.sql")
 
-    foreach ($tbl in $posHrdTables) {
-        Invoke-PgDumpTable -TableName $tbl -OutFile (Join-Path $dumpFolder "$tbl.sql")
-    }
+    if ($OnlyHrdPrefix) {
+        foreach ($tbl in $hrdPrefixTables) {
+            Invoke-PgDumpTable -TableName $tbl -OutFile (Join-Path $dumpFolder "$tbl.sql")
+        }
+    } else {
+        if (-not $OnlyHrdSchedule) {
+            foreach ($tbl in $posHrdTables) {
+                Invoke-PgDumpTable -TableName $tbl -OutFile (Join-Path $dumpFolder "$tbl.sql")
+            }
 
-    if ($IncludeWebServices) {
-        Invoke-PgDumpTable -TableName "web_services" -OutFile (Join-Path $dumpFolder "web_services.sql")
-        Invoke-PgDumpTable -TableName "web_outlet_services" -OutFile (Join-Path $dumpFolder "web_outlet_services.sql")
-    }
+            if ($IncludeWebServices) {
+                Invoke-PgDumpTable -TableName "web_services" -OutFile (Join-Path $dumpFolder "web_services.sql")
+                Invoke-PgDumpTable -TableName "web_outlet_services" -OutFile (Join-Path $dumpFolder "web_outlet_services.sql")
+            }
 
-    if ($IncludeGuestRatings) {
-        Invoke-PgDumpTable -TableName "ot_pos_guest_rating" -OutFile (Join-Path $dumpFolder "ot_pos_guest_rating.sql")
-        Invoke-PgDumpTable -TableName "web_guest_rating_submissions" -OutFile (Join-Path $dumpFolder "web_guest_rating_submissions.sql")
+            if ($IncludeGuestRatings) {
+                Invoke-PgDumpTable -TableName "ot_pos_guest_rating" -OutFile (Join-Path $dumpFolder "ot_pos_guest_rating.sql")
+                Invoke-PgDumpTable -TableName "web_guest_rating_submissions" -OutFile (Join-Path $dumpFolder "web_guest_rating_submissions.sql")
+            }
+        }
+
+        if ($IncludeHrdSchedule -or $OnlyHrdSchedule) {
+            foreach ($tbl in $hrdScheduleTables) {
+                Invoke-PgDumpTable -TableName $tbl -OutFile (Join-Path $dumpFolder "$tbl.sql")
+            }
+        }
     }
 }
 
@@ -239,14 +299,16 @@ BEGIN
     WHERE cur.kodekaryawan = t.kodekaryawan
       AND cur.primary_kodekaryawan IS NOT NULL;
 
-    -- Sync core HR attributes (outlet, dept, active, name, isadmin, foto_url) before restoring primary_kodekaryawan
+    -- Sync core HR attributes (outlet, dept, active, name, isadmin, foto_url, jadwaltetap, kodejadwal) before restoring primary_kodekaryawan
     UPDATE public.ot_hrd_karyawan_info cur
     SET kode_outlet = t.kode_outlet,
         departemen = t.departemen,
         active = t.active,
         namakaryawan = t.namakaryawan,
         isadmin = COALESCE(t.isadmin, cur.isadmin),
-        foto_url = COALESCE(NULLIF(t.foto_url, ''), cur.foto_url)
+        foto_url = COALESCE(NULLIF(t.foto_url, ''), cur.foto_url),
+        jadwaltetap = t.jadwaltetap,
+        kodejadwal = t.kodejadwal
     FROM public._tmp_sync_karyawan t
     WHERE cur.kodekaryawan = t.kodekaryawan
       AND (
@@ -256,6 +318,8 @@ BEGIN
           OR cur.namakaryawan IS DISTINCT FROM t.namakaryawan
           OR cur.isadmin IS DISTINCT FROM COALESCE(t.isadmin, cur.isadmin)
           OR cur.foto_url IS DISTINCT FROM COALESCE(NULLIF(t.foto_url, ''), cur.foto_url)
+          OR cur.jadwaltetap IS DISTINCT FROM t.jadwaltetap
+          OR cur.kodejadwal IS DISTINCT FROM t.kodejadwal
       );
 
     UPDATE public.ot_hrd_karyawan_info cur
@@ -274,7 +338,7 @@ Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile $karyawanPrepFile -Label "Creating t
 Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile $karyawanTempDumpFile -Label "Loading Production karyawan into temp table"
 Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile $karyawanMergeFile -Label "Inserting missing ot_hrd_karyawan_info rows"
 
-if ($IncludeGuestRatings) {
+if ($IncludeGuestRatings -and -not $OnlyHrdSchedule -and -not $OnlyHrdPrefix) {
     $grDump = Get-Content (Join-Path $dumpFolder "ot_pos_guest_rating.sql") -Raw -Encoding UTF8
     $grTempDumpFile = Join-Path $dumpFolder "_tmp_sync_guest_rating_load.sql"
     $grDump.Replace("COPY public.ot_pos_guest_rating (", "COPY public._tmp_sync_guest_rating (") | Set-Content -Path $grTempDumpFile -Encoding UTF8
@@ -307,8 +371,8 @@ Write-Host "`n========================================================" -Foregro
 Write-Host "[PHASE 3] Restoring target tables into Staging..." -ForegroundColor Cyan
 Write-Host "========================================================" -ForegroundColor Cyan
 
-$truncatePosHrdFile = Join-Path $dumpFolder "_truncate_pos_hrd.sql"
-@'
+if (-not $OnlyHrdSchedule -and -not $OnlyHrdPrefix) {
+    @'
 TRUNCATE TABLE
     public.pos_trans_point_member,
     public.ot_pos_trans_detail,
@@ -320,24 +384,24 @@ TRUNCATE TABLE
     public.ot_hrd_presensi_rekap;
 '@ | Set-Content -Path $truncatePosHrdFile -Encoding UTF8
 
-Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile $truncatePosHrdFile -Label "Truncating 7 POS/HRD target tables (no CASCADE)"
+    Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile $truncatePosHrdFile -Label "Truncating 7 POS/HRD target tables (no CASCADE)"
 
-Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile (Join-Path $dumpFolder "ot_pos_trans_payment.sql") -Label "Restoring ot_pos_trans_payment"
-Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile (Join-Path $dumpFolder "ot_pos_trans_payment_details.sql") -Label "Restoring ot_pos_trans_payment_details"
+    Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile (Join-Path $dumpFolder "ot_pos_trans_payment.sql") -Label "Restoring ot_pos_trans_payment"
+    Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile (Join-Path $dumpFolder "ot_pos_trans_payment_details.sql") -Label "Restoring ot_pos_trans_payment_details"
 
-# Load ot_pos_trans_master via temp table so member_id values not present in Staging web_members are safely nulled
-$masterDump = Get-Content (Join-Path $dumpFolder "ot_pos_trans_master.sql") -Raw -Encoding UTF8
-$masterTempDumpFile = Join-Path $dumpFolder "_tmp_sync_pos_master_load.sql"
-$masterDump.Replace("COPY public.ot_pos_trans_master (", "COPY public._tmp_sync_pos_master (") | Set-Content -Path $masterTempDumpFile -Encoding UTF8
+    # Load ot_pos_trans_master via temp table so member_id values not present in Staging web_members are safely nulled
+    $masterDump = Get-Content (Join-Path $dumpFolder "ot_pos_trans_master.sql") -Raw -Encoding UTF8
+    $masterTempDumpFile = Join-Path $dumpFolder "_tmp_sync_pos_master_load.sql"
+    $masterDump.Replace("COPY public.ot_pos_trans_master (", "COPY public._tmp_sync_pos_master (") | Set-Content -Path $masterTempDumpFile -Encoding UTF8
 
-$masterPrepFile = Join-Path $dumpFolder "_prep_pos_master.sql"
-@'
+    $masterPrepFile = Join-Path $dumpFolder "_prep_pos_master.sql"
+    @'
 DROP TABLE IF EXISTS public._tmp_sync_pos_master;
 CREATE TABLE public._tmp_sync_pos_master (LIKE public.ot_pos_trans_master INCLUDING DEFAULTS);
 '@ | Set-Content -Path $masterPrepFile -Encoding UTF8
 
-$masterMergeFile = Join-Path $dumpFolder "_merge_pos_master.sql"
-@'
+    $masterMergeFile = Join-Path $dumpFolder "_merge_pos_master.sql"
+    @'
 BEGIN;
 UPDATE public._tmp_sync_pos_master t
 SET member_id = NULL
@@ -353,18 +417,18 @@ DROP TABLE IF EXISTS public._tmp_sync_pos_master;
 COMMIT;
 '@ | Set-Content -Path $masterMergeFile -Encoding UTF8
 
-Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile $masterPrepFile -Label "Creating temp table for ot_pos_trans_master"
-Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile $masterTempDumpFile -Label "Loading Production ot_pos_trans_master into temp table"
-Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile $masterMergeFile -Label "Restoring ot_pos_trans_master (FK-safe member_id)"
+    Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile $masterPrepFile -Label "Creating temp table for ot_pos_trans_master"
+    Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile $masterTempDumpFile -Label "Loading Production ot_pos_trans_master into temp table"
+    Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile $masterMergeFile -Label "Restoring ot_pos_trans_master (FK-safe member_id)"
 
-Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile (Join-Path $dumpFolder "ot_pos_trans_detail.sql") -Label "Restoring ot_pos_trans_detail"
-Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile (Join-Path $dumpFolder "ot_hrd_absen_harian.sql") -Label "Restoring ot_hrd_absen_harian"
-Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile (Join-Path $dumpFolder "ot_hrd_karyawan_payroll_details.sql") -Label "Restoring ot_hrd_karyawan_payroll_details"
-Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile (Join-Path $dumpFolder "ot_hrd_presensi_rekap.sql") -Label "Restoring ot_hrd_presensi_rekap"
+    Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile (Join-Path $dumpFolder "ot_pos_trans_detail.sql") -Label "Restoring ot_pos_trans_detail"
+    Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile (Join-Path $dumpFolder "ot_hrd_absen_harian.sql") -Label "Restoring ot_hrd_absen_harian"
+    Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile (Join-Path $dumpFolder "ot_hrd_karyawan_payroll_details.sql") -Label "Restoring ot_hrd_karyawan_payroll_details"
+    Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile (Join-Path $dumpFolder "ot_hrd_presensi_rekap.sql") -Label "Restoring ot_hrd_presensi_rekap"
 
-if ($IncludeWebServices) {
-    $prepWsFile = Join-Path $dumpFolder "_prep_web_services.sql"
-    @'
+    if ($IncludeWebServices) {
+        $prepWsFile = Join-Path $dumpFolder "_prep_web_services.sql"
+        @'
 BEGIN;
 UPDATE public.ot_pos_gc_compliment
 SET web_service_id = NULL
@@ -375,25 +439,123 @@ DELETE FROM public.web_services;
 COMMIT;
 '@ | Set-Content -Path $prepWsFile -Encoding UTF8
 
-    Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile $prepWsFile -Label "Clearing web_services FK refs & deleting Staging web_services + web_outlet_services"
-    Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile (Join-Path $dumpFolder "web_services.sql") -Label "Restoring web_services"
-    Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile (Join-Path $dumpFolder "web_outlet_services.sql") -Label "Restoring web_outlet_services"
-}
+        Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile $prepWsFile -Label "Clearing web_services FK refs & deleting Staging web_services + web_outlet_services"
+        Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile (Join-Path $dumpFolder "web_services.sql") -Label "Restoring web_services"
+        Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile (Join-Path $dumpFolder "web_outlet_services.sql") -Label "Restoring web_outlet_services"
+    }
 
-if ($IncludeGuestRatings) {
-    $truncGuestRatingFile = Join-Path $dumpFolder "_truncate_guest_rating_sub.sql"
-    @'
+    if ($IncludeGuestRatings) {
+        $truncGuestRatingFile = Join-Path $dumpFolder "_truncate_guest_rating_sub.sql"
+        @'
 TRUNCATE TABLE public.web_guest_rating_submissions;
 '@ | Set-Content -Path $truncGuestRatingFile -Encoding UTF8
 
-    Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile $truncGuestRatingFile -Label "Truncating web_guest_rating_submissions"
-    Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile (Join-Path $dumpFolder "web_guest_rating_submissions.sql") -Label "Restoring web_guest_rating_submissions"
+        Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile $truncGuestRatingFile -Label "Truncating web_guest_rating_submissions"
+        Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile (Join-Path $dumpFolder "web_guest_rating_submissions.sql") -Label "Restoring web_guest_rating_submissions"
+    }
+}
+
+if ($OnlyHrdPrefix) {
+    $hrdAuthFkTables = @(
+        "hrd_report_tr_category",
+        "hrd_report_tr",
+        "hrd_master_faults",
+        "hrd_kpi_master_faults",
+        "hrd_report_kpi",
+        "hrd_report_tr_variable",
+        "hrd_kpi_variable",
+        "hrd_tr_faults",
+        "hrd_kpi_faults"
+    )
+
+    $truncHrdPrefixSql = "TRUNCATE TABLE`n    " + (($hrdPrefixTables | ForEach-Object { "public.$_" }) -join ",`n    ") + ";"
+    $truncHrdPrefixFile = Join-Path $dumpFolder "_truncate_hrd_prefix.sql"
+    $truncHrdPrefixSql | Set-Content -Path $truncHrdPrefixFile -Encoding UTF8
+
+    Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile $truncHrdPrefixFile -Label "Truncating all 17 hrd_* tables (no CASCADE)"
+
+    foreach ($tbl in $hrdPrefixTables) {
+        $srcDumpFile = Join-Path $dumpFolder "$tbl.sql"
+        if ($hrdAuthFkTables -contains $tbl) {
+            # Safely NULL created_by / update_by UUIDs that do not exist in Staging auth.users
+            $tmpTbl = "_tmp_sync_$tbl"
+            $tblDump = Get-Content $srcDumpFile -Raw -Encoding UTF8
+            $tmpDumpFile = Join-Path $dumpFolder "_tmp_load_$tbl.sql"
+            $tblDump.Replace("COPY public.$tbl (", "COPY public.$tmpTbl (") | Set-Content -Path $tmpDumpFile -Encoding UTF8
+
+            $prepFile = Join-Path $dumpFolder "_prep_$tbl.sql"
+            @"
+DROP TABLE IF EXISTS public.$tmpTbl;
+CREATE TABLE public.$tmpTbl (LIKE public.$tbl INCLUDING DEFAULTS);
+"@ | Set-Content -Path $prepFile -Encoding UTF8
+
+            $mergeFile = Join-Path $dumpFolder "_merge_$tbl.sql"
+            @"
+BEGIN;
+UPDATE public.$tmpTbl t
+SET created_by = NULL
+WHERE t.created_by IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM auth.users u WHERE u.id = t.created_by);
+
+UPDATE public.$tmpTbl t
+SET update_by = NULL
+WHERE t.update_by IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM auth.users u WHERE u.id = t.update_by);
+
+INSERT INTO public.$tbl
+SELECT * FROM public.$tmpTbl;
+
+DROP TABLE IF EXISTS public.$tmpTbl;
+COMMIT;
+"@ | Set-Content -Path $mergeFile -Encoding UTF8
+
+            Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile $prepFile -Label "Creating temp table for $tbl"
+            Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile $tmpDumpFile -Label "Loading Production $tbl into temp table"
+            Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile $mergeFile -Label "Restoring $tbl (FK-safe auth.users refs)"
+        } else {
+            Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile $srcDumpFile -Label "Restoring $tbl"
+        }
+    }
+} elseif ($IncludeHrdSchedule -or $OnlyHrdSchedule) {
+    $truncHrdSchedFile = Join-Path $dumpFolder "_truncate_hrd_schedule.sql"
+    @'
+TRUNCATE TABLE
+    public.hrd_presensi_ijin,
+    public.hrd_presensi_cuti,
+    public.hrd_jadwal_harian,
+    public.hrd_jadwal_tetap,
+    public.hrd_master_shift,
+    public.hrd_presensi_tag;
+'@ | Set-Content -Path $truncHrdSchedFile -Encoding UTF8
+
+    Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile $truncHrdSchedFile -Label "Truncating 6 HRD schedule/leave tables (no CASCADE)"
+
+    foreach ($tbl in $hrdScheduleTables) {
+        Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile (Join-Path $dumpFolder "$tbl.sql") -Label "Restoring $tbl"
+    }
 }
 
 # Sync any serial sequences on restored tables
+if (-not $OnlyHrdSchedule) {
+$seqTableList = if ($OnlyHrdPrefix) {
+    ($hrdPrefixTables | ForEach-Object { "'$_'" }) -join ",`n              "
+} else {
+    @(
+        "'ot_pos_trans_payment'",
+        "'ot_pos_trans_payment_details'",
+        "'ot_pos_trans_master'",
+        "'ot_pos_trans_detail'",
+        "'ot_hrd_absen_harian'",
+        "'ot_hrd_karyawan_payroll_details'",
+        "'ot_hrd_presensi_rekap'",
+        "'web_services'",
+        "'web_outlet_services'",
+        "'web_guest_rating_submissions'"
+    ) -join ",`n              "
+}
 $syncSeqFile = Join-Path $dumpFolder "_sync_sequences.sql"
-@'
-DO $$
+@"
+DO `$`$
 DECLARE
     rec record;
     seq_name text;
@@ -404,16 +566,7 @@ BEGIN
         FROM information_schema.columns
         WHERE table_schema = 'public'
           AND table_name IN (
-              'ot_pos_trans_payment',
-              'ot_pos_trans_payment_details',
-              'ot_pos_trans_master',
-              'ot_pos_trans_detail',
-              'ot_hrd_absen_harian',
-              'ot_hrd_karyawan_payroll_details',
-              'ot_hrd_presensi_rekap',
-              'web_services',
-              'web_outlet_services',
-              'web_guest_rating_submissions'
+              $seqTableList
           )
     LOOP
         seq_name := pg_get_serial_sequence(format('public.%I', rec.table_name), rec.column_name);
@@ -422,10 +575,11 @@ BEGIN
             EXECUTE format('SELECT setval(%L, %s)', seq_name, max_val);
         END IF;
     END LOOP;
-END $$;
-'@ | Set-Content -Path $syncSeqFile -Encoding UTF8
+END `$`$;
+"@ | Set-Content -Path $syncSeqFile -Encoding UTF8
 
 Invoke-PsqlFile -DbUrl $stagingUrl -SqlFile $syncSeqFile -Label "Synchronizing serial sequences"
+}
 
 # ==============================================================================
 # PHASE 4: Verification (Production vs Staging Row Counts)
@@ -434,8 +588,33 @@ Write-Host "`n========================================================" -Foregro
 Write-Host "[PHASE 4] Verifying Row Counts (Production vs Staging)..." -ForegroundColor Cyan
 Write-Host "========================================================" -ForegroundColor Cyan
 
+$verifyTableList = @("'master_outlet'", "'ot_hrd_karyawan_info'")
+if ($OnlyHrdPrefix) {
+    $verifyTableList += ($hrdPrefixTables | ForEach-Object { "'$_'" })
+} else {
+    if (-not $OnlyHrdSchedule) {
+        $verifyTableList += @(
+            "'ot_pos_trans_payment'",
+            "'ot_pos_trans_payment_details'",
+            "'ot_pos_trans_master'",
+            "'ot_pos_trans_detail'",
+            "'ot_hrd_absen_harian'",
+            "'ot_hrd_karyawan_payroll_details'",
+            "'ot_hrd_presensi_rekap'",
+            "'web_services'",
+            "'web_outlet_services'",
+            "'ot_pos_guest_rating'",
+            "'web_guest_rating_submissions'"
+        )
+    }
+    if ($IncludeHrdSchedule -or $OnlyHrdSchedule) {
+        $verifyTableList += ($hrdScheduleTables | ForEach-Object { "'$_'" })
+    }
+}
+$verifyTableSql = $verifyTableList -join ",`n          "
+
 $verifyFile = Join-Path $dumpFolder "_verify_counts.sql"
-@'
+@"
 SELECT table_name,
        (xpath('/row/cnt/text()', xml_count))[1]::text::int AS row_count
 FROM (
@@ -444,23 +623,11 @@ FROM (
     FROM information_schema.tables
     WHERE table_schema = 'public'
       AND table_name IN (
-          'master_outlet',
-          'ot_hrd_karyawan_info',
-          'ot_pos_trans_payment',
-          'ot_pos_trans_payment_details',
-          'ot_pos_trans_master',
-          'ot_pos_trans_detail',
-          'ot_hrd_absen_harian',
-          'ot_hrd_karyawan_payroll_details',
-          'ot_hrd_presensi_rekap',
-          'web_services',
-          'web_outlet_services',
-          'ot_pos_guest_rating',
-          'web_guest_rating_submissions'
+          $verifyTableSql
       )
 ) t
 ORDER BY table_name;
-'@ | Set-Content -Path $verifyFile -Encoding UTF8
+"@ | Set-Content -Path $verifyFile -Encoding UTF8
 
 Write-Host "`n[PRODUCTION ROW COUNTS]:" -ForegroundColor Yellow
 & $psqlPath $prodUrl -v ON_ERROR_STOP=1 -f $verifyFile
