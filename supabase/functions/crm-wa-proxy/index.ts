@@ -7,7 +7,10 @@ const corsHeaders = {
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-const ALLOWED_ROLES = new Set([5, 6, 8, 13, 14, 19])
+const HOLDING_OUTLET = '111'
+const HOLDING_ROLES = new Set([5, 8, 13, 18, 20])
+const BRANCH_ALLOWED_ROLES = new Set([5, 6, 8, 13, 14, 19])
+const ALLOWED_ROLES = new Set([5, 6, 8, 13, 14, 18, 19, 20])
 const LOCKED_OUTLET_ROLES = new Set([6, 14, 19])
 const MULTI_OUTLET_ROLES = new Set([5, 8, 13])
 const ALLOWED_ACTIONS = new Set(['connect', 'disconnect', 'send_text', 'send_media', 'status'])
@@ -115,15 +118,12 @@ Deno.serve(async (req: Request) => {
     const callerRole = Number(profile.user_role ?? profile.role_user ?? 0)
     if (!ALLOWED_ROLES.has(callerRole)) {
       return jsonResponse(
-        { error: `Akses ditolak. Role ${callerRole} tidak diizinkan mengakses CRM WhatsApp Outlet.` },
+        { error: `Akses ditolak. Role ${callerRole} tidak diizinkan mengakses CRM WhatsApp.` },
         403
       )
     }
 
     const callerOutlet = typeof profile.kode_outlet === 'string' ? profile.kode_outlet.trim() : ''
-    if (LOCKED_OUTLET_ROLES.has(callerRole) && !callerOutlet) {
-      return jsonResponse({ error: 'Kode outlet belum terdaftar pada profil Anda.' }, 403)
-    }
 
     const callerName =
       (typeof profile.full_name === 'string' && profile.full_name.trim()) ||
@@ -143,15 +143,37 @@ Deno.serve(async (req: Request) => {
     }
 
     const requestedOutlet = typeof body.kode_outlet === 'string' ? body.kode_outlet.trim() : ''
-    const targetOutlet = LOCKED_OUTLET_ROLES.has(callerRole) ? callerOutlet : requestedOutlet
-    if (!targetOutlet) {
-      return jsonResponse({ error: 'Kode outlet tujuan wajib diisi.' }, 400)
-    }
-    if (LOCKED_OUTLET_ROLES.has(callerRole) && requestedOutlet && requestedOutlet !== callerOutlet) {
-      return jsonResponse(
-        { error: `Akses ditolak. Anda terkunci pada cabang ${callerOutlet}.` },
-        403
-      )
+    const isHoldingTarget = requestedOutlet === HOLDING_OUTLET
+    let targetOutlet = ''
+
+    if (isHoldingTarget) {
+      if (!HOLDING_ROLES.has(callerRole)) {
+        return jsonResponse(
+          { error: `Akses ditolak. Role ${callerRole} tidak diizinkan mengelola WhatsApp Holding (111).` },
+          403
+        )
+      }
+      targetOutlet = HOLDING_OUTLET
+    } else {
+      if (!BRANCH_ALLOWED_ROLES.has(callerRole)) {
+        return jsonResponse(
+          { error: `Akses ditolak. Role ${callerRole} tidak diizinkan mengakses CRM WhatsApp Outlet.` },
+          403
+        )
+      }
+      if (LOCKED_OUTLET_ROLES.has(callerRole) && !callerOutlet) {
+        return jsonResponse({ error: 'Kode outlet belum terdaftar pada profil Anda.' }, 403)
+      }
+      targetOutlet = LOCKED_OUTLET_ROLES.has(callerRole) ? callerOutlet : requestedOutlet
+      if (!targetOutlet) {
+        return jsonResponse({ error: 'Kode outlet tujuan wajib diisi.' }, 400)
+      }
+      if (LOCKED_OUTLET_ROLES.has(callerRole) && requestedOutlet && requestedOutlet !== callerOutlet) {
+        return jsonResponse(
+          { error: `Akses ditolak. Anda terkunci pada cabang ${callerOutlet}.` },
+          403
+        )
+      }
     }
 
     if (!bridgeUrl || !bridgeSecret) {
@@ -163,7 +185,10 @@ Deno.serve(async (req: Request) => {
 
     // 4. Action-specific authorization & forwarding
     if (action === 'connect') {
-      if (callerRole !== 19 || targetOutlet !== callerOutlet) {
+      const canConnect = isHoldingTarget
+        ? HOLDING_ROLES.has(callerRole)
+        : callerRole === 19 && targetOutlet === callerOutlet
+      if (!canConnect) {
         return jsonResponse(
           {
             error:
@@ -179,7 +204,7 @@ Deno.serve(async (req: Request) => {
         actor_uid: callerUid,
         actor_name: callerName,
         actor_role: callerRole,
-        details: { source: 'crm-wa-proxy' },
+        details: { source: 'crm-wa-proxy', mode: isHoldingTarget ? 'HOLDING' : 'OUTLET' },
       })
 
       const res = await callBridge(bridgeUrl, bridgeSecret, 'POST', '/api/sessions/connect', {
@@ -193,8 +218,9 @@ Deno.serve(async (req: Request) => {
     }
 
     if (action === 'disconnect') {
-      const canDisconnect =
-        (callerRole === 19 && targetOutlet === callerOutlet) || callerRole === 8
+      const canDisconnect = isHoldingTarget
+        ? HOLDING_ROLES.has(callerRole)
+        : (callerRole === 19 && targetOutlet === callerOutlet) || callerRole === 8
       if (!canDisconnect) {
         return jsonResponse(
           {
@@ -215,7 +241,7 @@ Deno.serve(async (req: Request) => {
     }
 
     if (action === 'status') {
-      if (!MULTI_OUTLET_ROLES.has(callerRole) && targetOutlet !== callerOutlet) {
+      if (!isHoldingTarget && !MULTI_OUTLET_ROLES.has(callerRole) && targetOutlet !== callerOutlet) {
         return jsonResponse({ error: 'Akses ditolak untuk outlet lain.' }, 403)
       }
       const res = await callBridge(
@@ -227,12 +253,18 @@ Deno.serve(async (req: Request) => {
       return jsonResponse(res.data, res.status)
     }
 
-    // Send actions (send_text / send_media): strictly Role 19 or Role 6 on own outlet
-    if ((callerRole !== 19 && callerRole !== 6) || targetOutlet !== callerOutlet) {
+    // Send actions (send_text / send_media):
+    // - Holding (111): Role [5, 8, 13, 18, 20]
+    // - Branch outlet: strictly Role 19 or Role 6 on own outlet
+    const canSend = isHoldingTarget
+      ? HOLDING_ROLES.has(callerRole)
+      : (callerRole === 19 || callerRole === 6) && targetOutlet === callerOutlet
+    if (!canSend) {
       return jsonResponse(
         {
-          error:
-            'Akses ditolak. Hanya Resepsionis (Role 19) atau Admin Cabang (Role 6) pada outlet terkait yang dapat mengirim pesan.',
+          error: isHoldingTarget
+            ? 'Akses ditolak. Anda tidak diizinkan mengirim pesan WhatsApp Holding (111).'
+            : 'Akses ditolak. Hanya Resepsionis (Role 19) atau Admin Cabang (Role 6) pada outlet terkait yang dapat mengirim pesan.',
         },
         403
       )
